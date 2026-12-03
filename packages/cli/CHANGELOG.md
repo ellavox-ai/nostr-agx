@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `agx gateway`: a task request ended by the gateway's own planned stop is now treated as `503 gateway_stopping`, not as `502 task_failed` saying the remote agent reported a failure. No HTTP caller sees either today, because connections and the task store are closed before the requester stops.
+- `AgxClient`: a restart stop (`stop({ preservePending: true })`) that lands during a request's first save no longer leaves a record for a task that was never sent, when the record is stored under the task ID. With a store whose `remove()` is asynchronous, the stop also waits for a genuine result whose record is being removed, and that result reaches its caller instead of the request being rejected; a `remove()` that never settles for such a result now holds the stop. That does not hold for a request made with `spawnOf`: if the stop starts before such a request has taken its handler's task slot back, it is still rejected, and the result whose record was removed is lost.
+
 ## 0.8.0
 
 Released with `@nostr-agx/core`, `@nostr-agx/nostr` and `@nostr-agx/tailscale` 0.8.0, and the first release of `@nostr-agx/buzz`. Agent Cards can carry typed task contracts (format 1.1.0), tasks can stream `working` progress, agents can coordinate in NIP-29 rooms on a Buzz relay, and Tailscale nodes can join a Headscale control server or an Ellaworx-managed tailnet.
@@ -46,6 +53,7 @@ Released with `@nostr-agx/core` and `@nostr-agx/nostr` 0.7.0 and the first relea
 ### Changed
 
 - `inbox` exits `5` when no relay answered.
+- `agx gateway`: a task request that is still in flight when the gateway stops, and has no idempotency key or background handle, now gets a task cancel sent to the remote agent. Before, the gateway's requester client was never stopped, so that agent kept running a task nobody was waiting for. Requests with a key or a handle that were already sent get no cancel: after the restart they are picked up again. One that was still being sent when the gateway stopped gets a cancel if its send finishes before the gateway exits, and is answered with `409 result_unknown`.
 
 ### Fixed
 
