@@ -5,14 +5,19 @@
  * a live log to stdout (no transcript files). This scenario exercises:
  *
  *   - one room with several agents added in a single kind:9000 staff event;
- *   - agent-to-agent room lines addressed with `to` tags (`--room-listen`);
+ *   - agent-to-agent room lines addressed with `to` tags: a directed line
+ *     wakes exactly the addressee's listener (no human types in this demo);
  *   - a lead handler that SPAWNS SUB-AGENT TASKS with `ctx.spawn()`, which
- *     uses AGX's existing 1:1 transport (payloads never enter the room);
- *   - a human question typed into the room being answered by the lead agent.
+ *     uses AGX's existing 1:1 transport (payloads never enter the room).
  *
- * Prerequisites: pnpm build; a Buzz relay at DEMO_BUZZ_URL; optionally a TLS
- * cert at DEMO_TLS_CERT; the AGX payload relay on 127.0.0.1:7447 (or none, in
- * which case this script starts one). Node 22.6+ runs .ts directly.
+ * Prerequisites: pnpm build; a running Buzz relay (detected at preflight —
+ * TLS-fronted wss:// first, plain ws:// second; pin with DEMO_BUZZ_URL /
+ * DEMO_TLS_CERT); the AGX payload relay on 127.0.0.1:7447 (or none, in which
+ * case this script starts one). Node 22.6+ runs .ts directly.
+ *
+ * DEMO_ROOM_KEY=1 seals the room client-side (AES-256-GCM, BYO key): agents
+ * read and write plain, the relay operator and the human viewer in Buzz see
+ * ciphertext only.
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
@@ -35,15 +40,66 @@ const HUMAN_NPUB =
 	"npub1ptjwdff9l9d96fh94r8dgk5kh8hnyemdww7krxuk4a0v9j79yqdqeam3hw";
 
 const require = createRequire(import.meta.url);
-const { BuzzClient, createRoom, postStatus, readRoomHistory, participantToHex } = require(
-	join(REPO, "integrations/buzz/dist/index.js"),
-);
+const {
+	BuzzClient,
+	aesRoomCipher,
+	createRoom,
+	decodeRoomKey,
+	encodeRoomKey,
+	generateRoomKey,
+	postStatus,
+	readRoomHistory,
+	participantToHex,
+} = require(join(REPO, "integrations/buzz/dist/index.js"));
 const { localSigner } = require(join(REPO, "packages/nostr/dist/index.js"));
 
 if (!existsSync(AGX)) {
 	console.error(`agx is not built (${AGX}). Run: pnpm install && pnpm build`);
 	process.exit(1);
 }
+
+/**
+ * Client-side room encryption (BYO key), via DEMO_ROOM_KEY — or a shell
+ * AGX_ROOM_KEY, so the script always reads with the SAME key its agents seal
+ * with:
+ *
+ *   DEMO_ROOM_KEY=1 | auto   generate a fresh AES-256 key (printed once)
+ *   DEMO_ROOM_KEY=<hex/b64>  use that key
+ *   DEMO_ROOM_KEY=0          force plaintext even if AGX_ROOM_KEY is set
+ *   (neither set)            AGX_ROOM_KEY if exported, else plaintext
+ *
+ * When armed, this script's own relay clients seal and open kind-9 bodies and
+ * every spawned `agx` command inherits the key, so serve, room post and
+ * request all seal. The key never reaches the relay: the human viewer in Buzz
+ * sees what the operator sees — ciphertext.
+ */
+const DEMO_ROOM_KEY = process.env.DEMO_ROOM_KEY;
+let ROOM_CIPHER: ReturnType<typeof aesRoomCipher> | undefined;
+{
+	const wanted =
+		DEMO_ROOM_KEY !== undefined && DEMO_ROOM_KEY !== ""
+			? DEMO_ROOM_KEY === "0" || DEMO_ROOM_KEY === "false"
+				? undefined
+				: DEMO_ROOM_KEY
+			: process.env.AGX_ROOM_KEY;
+	if (wanted) {
+		const keyText =
+			wanted === "1" || wanted === "auto" || wanted === "generate"
+				? encodeRoomKey(generateRoomKey())
+				: wanted;
+		try {
+			ROOM_CIPHER = aesRoomCipher(decodeRoomKey(keyText));
+		} catch {
+			console.error(
+				`The room key (DEMO_ROOM_KEY${DEMO_ROOM_KEY ? "" : "/AGX_ROOM_KEY"}) is not valid: 64 hex characters, or 32 bytes of base64. Generate one with: agx room keygen`,
+			);
+			process.exit(1);
+		}
+		process.env.AGX_ROOM_KEY = keyText;
+	}
+}
+
+const SEALED = ROOM_CIPHER !== undefined;
 
 const AGX_COMMAND = "npx agx";
 
@@ -246,7 +302,7 @@ async function readRoom(profile: string, roomId: string): Promise<
 	const deadline = Date.now() + 120_000;
 	let lastError = "";
 	while (Date.now() < deadline) {
-		const client = new BuzzClient({ url: BUZZ_URL, signer: signerFor(profile), reconnect: false, ca: roomCa() });
+		const client = new BuzzClient({ url: BUZZ_URL, signer: signerFor(profile), reconnect: false, ca: roomCa(), roomCipher: ROOM_CIPHER });
 		try {
 			await client.connect();
 			const history = await readRoomHistory(client, roomId);
@@ -324,7 +380,10 @@ async function main(): Promise<void> {
 	const staffArgs = ["--json", "room", "staff", roomId, lead, auditor, summarizer];
 	if (HUMAN_NPUB && !staffArgs.includes(HUMAN_NPUB)) staffArgs.push(HUMAN_NPUB);
 	await demo("room-multi-requester", staffArgs);
-	note("One kind:9000 added all agents and the Buzz viewer; the OK's `members:` report is parsed into added/already-member/rejected lists.");
+	note(
+		"One kind:9000 added all agents and the Buzz viewer; the OK's `members:` report is parsed into added/already-member/rejected lists." +
+			(SEALED ? " The viewer's app renders the sealed room as ciphertext — the operator's view; only agents holding the room key read plain." : ""),
+	);
 
 	heading("Install the three handler modules");
 	const handlerDir = join(REPO, "integrations/buzz/examples");

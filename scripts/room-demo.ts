@@ -10,6 +10,7 @@
  *   3. Node 22.6+            (runs .ts directly)
  *
  *   node scripts/room-demo.ts            # a running Buzz relay is a preflight requirement
+ *   DEMO_ROOM_KEY=1 node scripts/room-demo.ts   # …with the room sealed client-side
  *
  * The demo creates three throwaway identities under a scratch AGX_HOME, so it
  * never touches the operator's ~/.agx.
@@ -42,13 +43,71 @@ const APP_URL = process.env.DEMO_APP_URL ?? "http://localhost:1431";
 let roomStreamClient: { close(): void } | null = null;
 
 const require = createRequire(import.meta.url);
-const { BuzzClient, createRoom, participantToHex, postStatus, readRoomHistory, subscribeRoom } = require(join(REPO, "integrations/buzz/dist/index.js"));
+const {
+	BuzzClient,
+	aesRoomCipher,
+	createRoom,
+	decodeRoomKey,
+	encodeRoomKey,
+	generateRoomKey,
+	participantToHex,
+	postStatus,
+	readRoomHistory,
+	subscribeRoom,
+} = require(join(REPO, "integrations/buzz/dist/index.js"));
 const { localSigner } = require(join(REPO, "packages/nostr/dist/index.js"));
 
 if (!existsSync(AGX)) {
 	console.error(`agx is not built (${AGX}). Run: pnpm install && pnpm build`);
 	process.exit(1);
 }
+
+/**
+ * Client-side room encryption (BYO key), via DEMO_ROOM_KEY — or a shell
+ * AGX_ROOM_KEY, so the script always reads with the SAME key its agents seal
+ * with:
+ *
+ *   DEMO_ROOM_KEY=1 | auto   generate a fresh AES-256 key (printed once)
+ *   DEMO_ROOM_KEY=<hex/b64>  use that key
+ *   DEMO_ROOM_KEY=0          force plaintext even if AGX_ROOM_KEY is set
+ *   (neither set)            AGX_ROOM_KEY if exported, else plaintext
+ *
+ * When armed, the demo's own relay clients seal and open kind-9 bodies, and
+ * every spawned `agx` command inherits AGX_ROOM_KEY so `room post`, `serve`
+ * and `request` seal their room traffic too. The key NEVER reaches the relay:
+ * a human watching in Buzz sees the room exactly as the relay operator does —
+ * ciphertext, plus who spoke when. Agents holding the key read plain.
+ */
+const DEMO_ROOM_KEY = process.env.DEMO_ROOM_KEY;
+let ROOM_CIPHER: ReturnType<typeof aesRoomCipher> | undefined;
+{
+	const wanted =
+		DEMO_ROOM_KEY !== undefined && DEMO_ROOM_KEY !== ""
+			? DEMO_ROOM_KEY === "0" || DEMO_ROOM_KEY === "false"
+				? undefined
+				: DEMO_ROOM_KEY
+			: process.env.AGX_ROOM_KEY;
+	if (wanted) {
+		const keyText =
+			wanted === "1" || wanted === "auto" || wanted === "generate"
+				? encodeRoomKey(generateRoomKey())
+				: wanted;
+		try {
+			ROOM_CIPHER = aesRoomCipher(decodeRoomKey(keyText));
+		} catch {
+			console.error(
+				`The room key (DEMO_ROOM_KEY${DEMO_ROOM_KEY ? "" : "/AGX_ROOM_KEY"}) is not valid: 64 hex characters, or 32 bytes of base64. Generate one with: agx room keygen`,
+			);
+			process.exit(1);
+		}
+		// Every agx child inherits this (envFor spreads process.env): the CLI's
+		// key resolution is --room-key → AGX_ROOM_KEY → profile.roomKey.
+		process.env.AGX_ROOM_KEY = keyText;
+	}
+}
+
+/** Whether this run seals the room — drives the viewer notes. */
+const SEALED = ROOM_CIPHER !== undefined;
 
 /**
  * Every command the demo logs is spelled the way a person runs it from
@@ -303,6 +362,11 @@ async function main(): Promise<void> {
 	say("> Every `agx` command below runs the checkout's build from the repository root: `npx agx …`, equivalently `pnpm exec agx …` (`node_modules/.bin/agx` → `packages/cli/dist/agx.js`; `pnpm install && pnpm build` first).");
 	note(`Scratch AGX_HOME: \`${home}\` (throwaway identities; the operator's ~/.agx is untouched).`);
 	note(`Room traffic → the detected self-hosted Buzz relay; task payloads → AGX's built-in local relay (${AGX_RELAY_URL}) over the existing 1:1 transport. The room only ever carries coordination. The detected URL is printed after preflight.`);
+	if (!SEALED) {
+		note("Rooms are plaintext on the wire here. Run with DEMO_ROOM_KEY=1 to seal every room body client-side (AES-256-GCM) — the Buzz viewer and the relay operator then see ciphertext; pass the same key again (DEMO_ROOM_KEY=<key>) to keep a room readable across runs.");
+	} else {
+		note(`Client-side room encryption is ON (AES-256-GCM, key ends …${process.env.AGX_ROOM_KEY?.slice(-8)}): every kind-9 body is sealed before it reaches the relay. The relay operator cannot read the room; the human viewer in Buzz sees ciphertext — a human who must follow the flow gets an agent's report through its own channels.`);
+	}
 
 	// ---- 0. preflight ------------------------------------------------------
 	heading("Preflight — the Buzz relay is up");
@@ -366,16 +430,24 @@ async function main(): Promise<void> {
 		signer: signerFor("room-demo-observer-key"),
 		reconnect: true,
 		ca: roomCa(),
+		// Ground truth for THIS script: the observer holds the room key, so
+		// sealed bodies print plain. The relay stored ciphertext.
+		roomCipher: ROOM_CIPHER,
 	});
 	await roomStreamClient.connect();
 	subscribeRoom(roomStreamClient, {
 		h: roomId,
-		onMessage: (message: { content: string; status: string | null }) => {
-			const preview = message.content.replace(/\s+/g, " ").slice(0, 140);
+		onMessage: (message: { content: string; status: string | null; undecryptable?: boolean }) => {
+			const preview = message.undecryptable
+				? "[sealed — no room key]"
+				: message.content.replace(/\s+/g, " ").slice(0, 140);
 			console.log(`[room] ${message.status ?? "chat"}  ${preview}`);
 		},
 	});
 	note("Streaming the room live ([room] lines = ground truth of the room's contents).");
+	if (SEALED) {
+		note(`The room is SEALED client-side (AES-256-GCM): this stream decrypts because the observer holds the key. The relay — and any Buzz viewer without it — relays ciphertext only. Room key (share out-of-band, never with the relay): ${process.env.AGX_ROOM_KEY}`);
+	}
 
 	// The human viewer is staffed LATE — seconds before the traffic — because
 	// the app's live route starts when the member-added notice arrives while
@@ -443,7 +515,12 @@ async function main(): Promise<void> {
 	if (HUMAN_NPUB && process.env.DEMO_STAFF_HUMAN !== "0") {
 		await demo("room-demo-owner", ["room", "staff", roomId, HUMAN_NPUB]);
 		await sleep(2_000); // let the viewer's app take the live route
-		note(`Human viewer staffed (${HUMAN_NPUB}) — their app should now be streaming this room live.`);
+		note(
+			`Human viewer staffed (${HUMAN_NPUB}) — their app should now be streaming this room live.` +
+				(SEALED
+					? " The bodies arrive SEALED: the app shows ciphertext, which is the demo's point — the operator's view. A human who must read the flow gets it from an agent holding the key, reported through its own channels (Slack, email, …)."
+					: ""),
+		);
 	}
 
 	// ---- 4. coordination ----------------------------------------------------
@@ -559,7 +636,7 @@ async function readRoomAsObserver(roomId: string): Promise<unknown[]> {
 	const deadline = Date.now() + 120_000;
 	let lastError = "";
 	while (Date.now() < deadline) {
-		const client = new BuzzClient({ url: BUZZ_URL, signer, reconnect: false, ca: roomCa() });
+		const client = new BuzzClient({ url: BUZZ_URL, signer, reconnect: false, ca: roomCa(), roomCipher: ROOM_CIPHER });
 		try {
 			await client.connect();
 			const history = await readRoomHistory(client, roomId);

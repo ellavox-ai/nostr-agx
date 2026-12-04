@@ -3,13 +3,16 @@
  *
  * Brings up (or reuses) the stack, mints throwaway profiles, creates and staffs
  * a room, starts the LLM agents from examples/ollama/runner.mjs, requests
- * `workflow.lead`, asks a human question into the room mid-task, verifies the
- * room's coordination and payload isolation, and archives the room.
+ * `workflow.lead`, and verifies the room's coordination and payload isolation.
+ * A human viewer staffed into the room watches passively in Buzz (ciphertext
+ * when DEMO_ROOM_KEY arms the seal). The room is archived only with
+ * DEMO_ARCHIVE=1.
  *
  * Prerequisites:
  *   1. Built CLI:             pnpm install && pnpm build
- *   2. A Buzz relay at DEMO_BUZZ_URL with its RELAY_URL set to the same URL
- *      (defaults to wss://localhost:3443)
+ *   2. A running Buzz relay   (detected at preflight: wss://localhost:3443 —
+ *      the terminator this script starts when :3443 is free — then plain
+ *      ws://localhost:3000; pin with DEMO_BUZZ_URL / DEMO_TLS_CERT)
  *   3. Ollama running with a tool-capable model pulled (default qwen3:8b)
  *   4. Node 22.6+ (runs .ts directly)
  *
@@ -26,6 +29,7 @@
  *
  *   node scripts/ollama-demo.ts
  *   DEMO_MODE=existing DEMO_HUMAN_NPUB=npub1… node scripts/ollama-demo.ts
+ *   DEMO_ROOM_KEY=1 node scripts/ollama-demo.ts    # seal the room (BYO AES-256 key)
  *
  * Everything prints live to stdout. The scratch AGX_HOME is deleted at the end
  * unless DEMO_KEEP=1.
@@ -62,9 +66,16 @@ const APP_URL = process.env.DEMO_APP_URL ?? "http://localhost:1431";
 const AGX_RELAY_URL = "ws://127.0.0.1:7447";
 
 const require = createRequire(import.meta.url);
-const { BuzzClient, createRoom, postStatus, readRoomHistory } = require(
-	join(REPO, "integrations/buzz/dist/index.js"),
-);
+const {
+	BuzzClient,
+	aesRoomCipher,
+	createRoom,
+	decodeRoomKey,
+	encodeRoomKey,
+	generateRoomKey,
+	postStatus,
+	readRoomHistory,
+} = require(join(REPO, "integrations/buzz/dist/index.js"));
 const { localSigner, generateKeypair } = require(join(REPO, "packages/nostr/dist/index.js"));
 
 if (!existsSync(AGX)) {
@@ -79,6 +90,50 @@ if (MODE !== "ondemand" && MODE !== "existing") {
 	console.error(`DEMO_MODE must be "ondemand" or "existing" (got "${MODE}")`);
 	process.exit(1);
 }
+
+/**
+ * Client-side room encryption (BYO key), via DEMO_ROOM_KEY — or a shell
+ * AGX_ROOM_KEY, so the script always reads with the SAME key its agents seal
+ * with (a stale shell key with a keyless script was a "sealed — no room key"
+ * mystery):
+ *
+ *   DEMO_ROOM_KEY=1 | auto   generate a fresh AES-256 key (printed once)
+ *   DEMO_ROOM_KEY=<hex/b64>  use that key
+ *   DEMO_ROOM_KEY=0          force plaintext even if AGX_ROOM_KEY is set
+ *   (neither set)            AGX_ROOM_KEY if exported, else plaintext
+ *
+ * When armed, this script's own relay clients seal and open kind-9 bodies and
+ * every spawned `agx` command (and the sub-agents it mints) inherits the key,
+ * so every serve seals. The key never reaches the relay: the human viewer in
+ * Buzz — the operator's view — sees ciphertext.
+ */
+const DEMO_ROOM_KEY = process.env.DEMO_ROOM_KEY;
+let ROOM_CIPHER: ReturnType<typeof aesRoomCipher> | undefined;
+{
+	const wanted =
+		DEMO_ROOM_KEY !== undefined && DEMO_ROOM_KEY !== ""
+			? DEMO_ROOM_KEY === "0" || DEMO_ROOM_KEY === "false"
+				? undefined
+				: DEMO_ROOM_KEY
+			: process.env.AGX_ROOM_KEY;
+	if (wanted) {
+		const keyText =
+			wanted === "1" || wanted === "auto" || wanted === "generate"
+				? encodeRoomKey(generateRoomKey())
+				: wanted;
+		try {
+			ROOM_CIPHER = aesRoomCipher(decodeRoomKey(keyText));
+		} catch {
+			console.error(
+				`The room key (DEMO_ROOM_KEY${DEMO_ROOM_KEY ? "" : "/AGX_ROOM_KEY"}) is not valid: 64 hex characters, or 32 bytes of base64. Generate one with: agx room keygen`,
+			);
+			process.exit(1);
+		}
+		process.env.AGX_ROOM_KEY = keyText;
+	}
+}
+
+const SEALED = ROOM_CIPHER !== undefined;
 
 // ------------------------------------------------------------------ demo log
 
@@ -108,6 +163,8 @@ let roomStreamClient: { close(): void } | null = null;
 interface RoomStreamMessage {
 	content: string;
 	status: string | null;
+	/** Set when the body was sealed and this stream has no matching key. */
+	undecryptable?: boolean;
 }
 
 interface Run {
@@ -324,7 +381,7 @@ async function readRoom(profile: string, roomId: string): Promise<
 	const deadline = Date.now() + 120_000;
 	let lastError = "";
 	while (Date.now() < deadline) {
-		const client = new BuzzClient({ url: BUZZ_URL, signer: signerFor(profile), reconnect: false, ca: roomCa() });
+		const client = new BuzzClient({ url: BUZZ_URL, signer: signerFor(profile), reconnect: false, ca: roomCa(), roomCipher: ROOM_CIPHER });
 		try {
 			await client.connect();
 			const history = await readRoomHistory(client, roomId);
@@ -366,8 +423,11 @@ async function waitForOllama(): Promise<void> {
 async function main(): Promise<void> {
 	say("# AGX × Buzz × Ollama flow");
 	say("");
-	say(`Mode: ${MODE} · room relay: ${BUZZ_URL} · model: ${OLLAMA_MODEL}@${OLLAMA_HOST}`);
+	say(`Mode: ${MODE} · room relay: ${BUZZ_URL || "detected at preflight"} · model: ${OLLAMA_MODEL}@${OLLAMA_HOST}`);
 	say(`Scratch AGX_HOME: ${home}${process.env.DEMO_KEEP ? " (kept)" : ""}`);
+	if (!SEALED) {
+		note("Rooms are plaintext on the wire here. Run with DEMO_ROOM_KEY=1 to seal every room body client-side (AES-256-GCM): the relay operator and the human viewer in Buzz then see ciphertext — the agents still converse as usual, because they hold the key.");
+	}
 
 	heading("Preflight — relay, TLS, payload transport, Ollama");
 	if (!(await portOpen(3443))) {
@@ -468,7 +528,10 @@ async function main(): Promise<void> {
 					"  and watch whether the conversation starts streaming live.",
 			);
 		} else {
-			note(`Human viewer: ${HUMAN_NPUB} — staffed right before the traffic starts (late staffing keeps their app's live route in step).`);
+			note(
+				`Human viewer: ${HUMAN_NPUB} — staffed right before the traffic starts (late staffing keeps their app's live route in step).` +
+					(SEALED ? " Their app renders the room as ciphertext — the operator's view, which is the point: an agent holding the key would report readable status through its own channels." : ""),
+			);
 		}
 	} else {
 		note("NO HUMAN STAFFED: rooms are member-only. A Buzz viewer who is not staffed sees the room and its participants but NOT A SINGLE MESSAGE. To watch as a human, rerun with: DEMO_HUMAN_NPUB=<your Buzz viewer npub>");
@@ -486,16 +549,24 @@ async function main(): Promise<void> {
 		signer: signerFor("ollama-requester"),
 		reconnect: true,
 		ca: roomCa(),
+		// Ground truth for THIS script: the requester holds the room key, so
+		// sealed bodies print plain. The relay stored ciphertext.
+		roomCipher: ROOM_CIPHER,
 	});
 	await roomStreamClient.connect();
 	subscribeRoom(roomStreamClient, {
 		h: roomId,
 		onMessage: (message) => {
-			const preview = message.content.replace(/\s+/g, " ").slice(0, 140);
+			const preview = message.undecryptable
+				? "[sealed — no room key]"
+				: message.content.replace(/\s+/g, " ").slice(0, 140);
 			console.log(`[room] ${message.status ?? "chat"}  ${preview}`);
 		},
 	});
 	note("Streaming the room live ([room] lines = ground truth of the room's contents).");
+	if (SEALED) {
+		note(`The room is SEALED client-side (AES-256-GCM): this stream reads plain because the requester holds the key; the relay stores ciphertext only. Room key (share out-of-band, never with the relay): ${process.env.AGX_ROOM_KEY}`);
+	}
 
 	heading(`Start the agents (${MODE})`);
 	const serves: { child: ChildProcess; output: () => string }[] = [];
