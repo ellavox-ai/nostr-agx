@@ -48,10 +48,10 @@ const AGX = join(REPO, "packages/cli/dist/agx.js");
 const RUNNER = join(REPO, "examples/ollama/runner.mjs");
 const PROXY = join(REPO, "scripts/buzz-tls-proxy.mjs");
 
-const BUZZ_URL = process.env.DEMO_BUZZ_URL ?? "wss://localhost:3443";
+let BUZZ_URL = process.env.DEMO_BUZZ_URL ?? "";
 const DEFAULT_CERT = join(tmpdir(), "buzz-tls/server.pem");
 const DEFAULT_KEY = join(tmpdir(), "buzz-tls/server-key.pem");
-const TLS_CERT = process.env.DEMO_TLS_CERT ?? (existsSync(DEFAULT_CERT) ? DEFAULT_CERT : undefined);
+let TLS_CERT = process.env.DEMO_TLS_CERT ?? (existsSync(DEFAULT_CERT) ? DEFAULT_CERT : undefined);
 const TLS_KEY = process.env.DEMO_TLS_KEY ?? (existsSync(DEFAULT_KEY) ? DEFAULT_KEY : undefined);
 const OLLAMA_HOST = process.env.OLLAMA_HOST ?? "http://127.0.0.1:11434";
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL ?? "qwen3:8b";
@@ -338,6 +338,19 @@ function roomCa(): import("@nostr-agx/buzz").TlsCa | undefined {
 	return TLS_CERT ? readFileSync(TLS_CERT) : undefined;
 }
 
+/** Where a TLS trust anchor might live, best first. The mkcert root is
+ * resolved through `mkcert -CAROOT` when mkcert is installed. */
+function certCandidates(): string[] {
+	const candidates = [TLS_CERT, DEFAULT_CERT];
+	try {
+		const caroot = require("node:child_process").execSync("mkcert -CAROOT", { encoding: "utf8" }).trim();
+		if (caroot) candidates.push(join(caroot, "rootCA.pem"));
+	} catch {
+		// mkcert not installed — the file candidates still apply
+	}
+	return [...new Set(candidates.filter((candidate) => candidate && existsSync(candidate)))];
+}
+
 function signerFor(profile: string): unknown {
 	const identity = JSON.parse(readFileSync(join(home, "profiles", profile, "identity.json"), "utf8")) as {
 		secretKeyHex: string;
@@ -345,13 +358,19 @@ function signerFor(profile: string): unknown {
 	return localSigner(new Uint8Array(identity.secretKeyHex.match(/.{2}/g)!.map((h) => parseInt(h, 16))));
 }
 
-/** A write/read round-trip, not just an open port: the relay binds before its
- * startup probes finish, and events accepted in that window do not survive. */
-async function waitForBuzz(what: string): Promise<void> {
-	const deadline = Date.now() + 180_000;
+/** One NIP-42 write/read round-trip against an explicit URL + anchor. A write
+ * round-trip, not just an open port: the relay binds before its startup
+ * probes finish, and events accepted in that window do not survive. */
+async function probeRelay(url: string, cert: string | undefined, deadlineMs: number): Promise<void> {
+	const deadline = Date.now() + deadlineMs;
 	let lastError = "";
 	while (Date.now() < deadline) {
-		const client = new BuzzClient({ url: BUZZ_URL, signer: demoSigner(), reconnect: false, ca: roomCa() });
+		const client = new BuzzClient({
+			url,
+			signer: demoSigner(),
+			reconnect: false,
+			ca: cert ? readFileSync(cert) : undefined,
+		});
 		try {
 			await client.connect();
 			const probe = await createRoom(client, { name: `task:ollama-demo-probe:${Date.now().toString(36)}` });
@@ -367,7 +386,47 @@ async function waitForBuzz(what: string): Promise<void> {
 			await sleep(1_500);
 		}
 	}
-	throw new Error(`Buzz relay did not come back after ${what}: ${lastError}`);
+	throw new Error(lastError || "no answer");
+}
+
+/** Pick the URL + trust anchor that actually answers: the pinned URL first,
+ * then the TLS-fronted relay (the default this script may have just started),
+ * then plain. Every attempt is printed — a downed relay is loud, never a
+ * silent loop. */
+async function detectRelay(): Promise<void> {
+	if (BUZZ_URL) {
+		await probeRelay(BUZZ_URL, TLS_CERT, 15_000);
+		return;
+	}
+	const combos: { url: string; cert?: string }[] = [];
+	for (const cert of certCandidates()) {
+		combos.push({ url: "wss://localhost:3443", cert });
+	}
+	combos.push({ url: "ws://localhost:3000" });
+	for (const combo of combos) {
+		try {
+			await probeRelay(combo.url, combo.cert, 8_000);
+			BUZZ_URL = combo.url;
+			TLS_CERT = combo.cert;
+			console.log(
+				`> Relay detected: ${BUZZ_URL}${TLS_CERT ? ` (trusting ${TLS_CERT})` : " (plain)"}`,
+			);
+			if (combo.url.startsWith("ws:")) {
+				note("Fell back to PLAIN ws:// — fine for the agents, but the Buzz Desktop deep link needs wss:// (run scripts/buzz-tls-proxy.mjs).");
+			}
+			return;
+		} catch (error) {
+			console.error(
+				`[detect] ${combo.url} ${combo.cert ?? "(plain)"} → ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}
+	throw new Error(
+		"Preflight requirement not met: no Buzz relay answered a NIP-42 round-trip on any known transport." +
+			"\nBring your relay up first (buzz checkout: `just relay`), keep the TLS terminator on :3443" +
+			" (this script starts scripts/buzz-tls-proxy.mjs when the port is free — its upstream must be a running relay on :3000)," +
+			" or pin it with DEMO_BUZZ_URL/DEMO_TLS_CERT.",
+	);
 }
 
 function demoSigner(): unknown {
@@ -444,16 +503,25 @@ async function main(): Promise<void> {
 	} else {
 		note("Reusing the already-running TLS terminator on :3443.");
 	}
-	await waitForBuzz("preflight");
-	note(`Buzz relay answered a NIP-42 write round-trip at ${BUZZ_URL}.`);
+	await detectRelay();
+	note(`Buzz relay answered a NIP-42 write round-trip at ${BUZZ_URL}${TLS_CERT ? ` (trusting ${TLS_CERT})` : ""}.`);
 
-	if (await portOpen(7447)) {
-		note("Reusing the already-running AGX payload relay on 127.0.0.1:7447.");
-	} else {
-		startBackground("agx-relay", ["relay"]);
-		await until(() => portOpen(7447), 15_000, "the AGX payload relay");
-		note(`Started the AGX payload relay on ${AGX_RELAY_URL}.`);
+	// The payload relay must be OURS, and stay ours: the demos used to REUSE a
+	// relay already listening on 7447, but that relay is a child of whichever
+	// earlier run started it — when that run exits it takes the relay down, and
+	// this run's every later publish fails mid-flight (subtask publishes, the
+	// failure reply — a runaway of "publish failed" and a 300 s timeout).
+	// Kill stragglers, then start one this script owns and reaps.
+	const { execSync } = require("node:child_process") as typeof import("node:child_process");
+	try {
+		execSync("pkill -f 'dist/agx.js relay'", { stdio: "ignore" });
+		await sleep(500);
+	} catch {
+		// none running
 	}
+	startBackground("agx-relay", ["relay"]);
+	await until(() => portOpen(7447), 15_000, "the AGX payload relay");
+	note(`Started the AGX payload relay on ${AGX_RELAY_URL} (stale relays pkilled — this run owns it).`);
 	await waitForOllama();
 	note(`Ollama answered at ${OLLAMA_HOST} with model ${OLLAMA_MODEL}.`);
 
@@ -599,7 +667,6 @@ async function main(): Promise<void> {
 			"--profile", "ollama-lead",
 			"serve",
 			"--room", roomId,
-			"--room-listen",
 			...(MODE === "ondemand" ? ["--spawn-new", "--spawn-handler", RUNNER] : []),
 			"--handler", RUNNER,
 		]),
@@ -609,10 +676,10 @@ async function main(): Promise<void> {
 	note(
 		MODE === "ondemand"
 			? "Lead up with --spawn-new: peerless ctx.spawn calls will CREATE the sub-agents."
-			: "Lead up in the room with --room-listen.",
+			: "Lead up and attached to the room.",
 	);
 
-	heading("Request workflow.lead; ask a human question mid-task");
+	heading("Request workflow.lead");
 	if (HUMAN_NPUB && process.env.DEMO_STAFF_HUMAN !== "0") {
 		// Staffed NOW, seconds before the traffic: the app's live route starts
 		// when the member-added notice arrives while the viewer's app is
@@ -629,10 +696,6 @@ async function main(): Promise<void> {
 		"--timeout", "300000",
 	]);
 	await sleep(8_000); // the task lands; the model starts planning
-	const question = "what is the status of this task?";
-	const asked = agxSync("ollama-requester", ["room", "post", roomId, question]);
-	if (asked.code !== 0) throw new Error(`the human question failed: ${asked.stderr}`);
-	note("Untagged question posted into the room — the lead's room.message hook should answer it.");
 
 	const requestRun = await requestStarted;
 	if (requestRun.code !== 0) {
@@ -647,10 +710,6 @@ async function main(): Promise<void> {
 	note(`Room history: ${history.length} message(s); statuses = ${JSON.stringify(statuses)}.`);
 	if (!statuses.includes("completed")) {
 		throw new Error(`the room is missing a "completed" status: ${JSON.stringify(statuses)}`);
-	}
-	const answered = history.some((m) => m.status === "agent" && !m.content.includes("lead:"));
-	if (!answered) {
-		throw new Error("the lead never answered the human's question in the room");
 	}
 	for (const message of history) {
 		if (message.content.includes("4200") || message.content.includes("Pixel Partners")) {

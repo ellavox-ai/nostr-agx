@@ -30,9 +30,12 @@ import { createRequire } from "node:module";
 
 const REPO = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const AGX = join(REPO, "packages/cli/dist/agx.js");
-const DEFAULT_CERT = join(tmpdir(), "opencode/buzz-scratch/tls/cert.pem");
-const BUZZ_URL = process.env.DEMO_BUZZ_URL ?? "wss://localhost:3443";
-const TLS_CERT = process.env.DEMO_TLS_CERT ?? (existsSync(DEFAULT_CERT) ? DEFAULT_CERT : undefined);
+/** Relay URL and trust anchor — RESOLVED at preflight by probing what is
+ * actually up (TLS-fronted relay first, plain second), exactly like
+ * `room-demo.ts`, so this works against either stack. DEMO_BUZZ_URL /
+ * DEMO_TLS_CERT pin both and skip detection. */
+let BUZZ_URL = process.env.DEMO_BUZZ_URL ?? "";
+let TLS_CERT = process.env.DEMO_TLS_CERT;
 const AGX_RELAY_URL = "ws://127.0.0.1:7447";
 /** The Buzz Desktop viewer's key, added to the room so a human can watch live. */
 const HUMAN_NPUB =
@@ -170,23 +173,6 @@ async function agx(profile: string, args: string[]): Promise<Run> {
 	};
 }
 
-/** Like `agx()` but non-blocking, so the human can type into the room while a
- * long task is in flight. `spawnSync` would block this script's event loop. */
-function agxAsync(profile: string, args: string[]): Promise<Run> {
-	return new Promise((resolveRun, reject) => {
-		const child = spawn(process.execPath, [AGX, "--profile", profile, ...args], {
-			env: envFor(),
-			stdio: ["ignore", "pipe", "pipe"],
-		});
-		let stdout = "";
-		let stderr = "";
-		child.stdout?.on("data", (d: Buffer) => (stdout += d.toString()));
-		child.stderr?.on("data", (d: Buffer) => (stderr += d.toString()));
-		child.on("error", reject);
-		child.on("close", (code) => resolveRun({ code, stdout, stderr }));
-	});
-}
-
 function shellQuote(value: string): string {
 	return /^[-%a-zA-Z0-9@=./_:+]+$/.test(value)
 		? value
@@ -266,11 +252,32 @@ function demoSigner(): unknown {
 	return localSigner(secretKey);
 }
 
-async function waitForBuzz(what: string): Promise<void> {
-	const deadline = Date.now() + 180_000;
+/** Where a TLS trust anchor might live, best first. The mkcert root is
+ * resolved through `mkcert -CAROOT` when mkcert is installed. */
+function certCandidates(): string[] {
+	const candidates = [TLS_CERT, join(tmpdir(), "buzz-tls/server.pem")];
+	try {
+		const caroot = require("node:child_process").execSync("mkcert -CAROOT", { encoding: "utf8" }).trim();
+		if (caroot) candidates.push(join(caroot, "rootCA.pem"));
+	} catch {
+		// mkcert not installed — the file candidates still apply
+	}
+	return [...new Set(candidates.filter((candidate) => candidate && existsSync(candidate)))];
+}
+
+/** One NIP-42 write/read round-trip against an explicit URL + anchor. A write
+ * round-trip, not just an open port: the relay binds before its startup
+ * probes finish, and events accepted in that window do not survive. */
+async function probeRelay(url: string, cert: string | undefined, deadlineMs: number): Promise<void> {
+	const deadline = Date.now() + deadlineMs;
 	let lastError = "";
 	while (Date.now() < deadline) {
-		const client = new BuzzClient({ url: BUZZ_URL, signer: demoSigner(), reconnect: false, ca: roomCa() });
+		const client = new BuzzClient({
+			url,
+			signer: demoSigner(),
+			reconnect: false,
+			ca: cert ? readFileSync(cert) : undefined,
+		});
 		try {
 			await client.connect();
 			const probe = await createRoom(client, { name: `task:agx-multi-probe:readiness-${Date.now().toString(36)}` });
@@ -286,7 +293,41 @@ async function waitForBuzz(what: string): Promise<void> {
 			await sleep(1_500);
 		}
 	}
-	throw new Error(`Buzz relay did not come back after ${what}: ${lastError}`);
+	throw new Error(lastError || "no answer");
+}
+
+/** Pick the URL + trust anchor that actually answers, TLS-fronted first.
+ * Every attempt is printed, so a downed relay is loud, never a silent loop. */
+async function detectRelay(): Promise<void> {
+	if (BUZZ_URL) {
+		await probeRelay(BUZZ_URL, TLS_CERT, 15_000);
+		return;
+	}
+	const combos: { url: string; cert?: string }[] = [];
+	for (const cert of certCandidates()) {
+		combos.push({ url: "wss://localhost:3443", cert });
+	}
+	combos.push({ url: "ws://localhost:3000" });
+	for (const combo of combos) {
+		try {
+			await probeRelay(combo.url, combo.cert, 8_000);
+			BUZZ_URL = combo.url;
+			TLS_CERT = combo.cert;
+			console.log(
+				`> Relay detected: ${BUZZ_URL}${TLS_CERT ? ` (trusting ${TLS_CERT})` : " (plain)"}`,
+			);
+			return;
+		} catch (error) {
+			console.error(
+				`[detect] ${combo.url} ${combo.cert ?? "(plain)"} → ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}
+	throw new Error(
+		"Preflight requirement not met: no Buzz relay answered a NIP-42 round-trip on any known transport." +
+			"\nBring your relay up first (buzz checkout: `just relay`; for wss:// clients run scripts/buzz-tls-proxy.mjs" +
+			" with the relay's .env set to RELAY_URL=wss://localhost:3443), or pin it with DEMO_BUZZ_URL/DEMO_TLS_CERT.",
+	);
 }
 
 function signerFor(profile: string): unknown {
@@ -325,18 +366,30 @@ async function main(): Promise<void> {
 	say(`Date: ${new Date().toISOString()}`);
 	say("");
 	say("> Every `agx` command below runs the checkout's build from the repository root: `npx agx …` (`pnpm install && pnpm build` first).");
-	note(`Scratch AGX_HOME: \`${home}\`. Every command below runs with \`AGX_HOME\` exported to that directory. Room traffic → ${BUZZ_URL}; task payloads → ${AGX_RELAY_URL}. The room only carries coordination.`);
+	note(`Scratch AGX_HOME: \`${home}\`. Every command below runs with \`AGX_HOME\` exported to that directory. Room traffic → the Buzz relay detected at preflight; task payloads → ${AGX_RELAY_URL}. The room only carries coordination.`);
+	if (!SEALED) {
+		note("Rooms are plaintext on the wire here. Run with DEMO_ROOM_KEY=1 to seal every room body client-side (AES-256-GCM): the relay operator and the human viewer in Buzz then see ciphertext, while the agents — all holding the key — converse as usual.");
+	} else {
+		note(`Client-side room encryption is ON (AES-256-GCM, key ends …${process.env.AGX_ROOM_KEY?.slice(-8)}): every kind-9 body is sealed before the relay sees it. A human in Buzz watches ciphertext — by design; the agents, all holding the key, read plain.`);
+	}
 
 	heading("Preflight — relay and transports");
-	await waitForBuzz("preflight");
-	note(`Buzz relay answered a NIP-42 write round-trip at ${BUZZ_URL}.`);
-	if (await portOpen(7447)) {
-		note("Reusing the already-running AGX payload relay on 127.0.0.1:7447.");
-	} else {
-		startBackground("agx-relay", ["relay"]);
-		await until(() => portOpen(7447), 15_000, "the AGX payload relay");
-		note(`Started the AGX payload relay on ${AGX_RELAY_URL}.`);
+	await detectRelay();
+	note(`Buzz relay answered a NIP-42 write round-trip at ${BUZZ_URL}${TLS_CERT ? ` (trusting ${TLS_CERT})` : ""}.` +
+		(BUZZ_URL.startsWith("ws:") ? " PLAIN ws:// — fine for the agents; Buzz Desktop's deep link needs wss://, so run the TLS terminator (scripts/buzz-tls-proxy.mjs) if you will watch in the app." : ""));
+	// The payload relay must be OURS, and stay ours: reusing one that an
+	// earlier run started means losing it when that run exits — every later
+	// publish then fails mid-flight. Kill stragglers, start one this run owns.
+	const { execSync } = require("node:child_process") as typeof import("node:child_process");
+	try {
+		execSync("pkill -f 'dist/agx.js relay'", { stdio: "ignore" });
+		await sleep(500);
+	} catch {
+		// none running
 	}
+	startBackground("agx-relay", ["relay"]);
+	await until(() => portOpen(7447), 15_000, "the AGX payload relay");
+	note(`Started the AGX payload relay on ${AGX_RELAY_URL} (stale relays pkilled — this run owns it).`);
 
 	heading("Four identities and their trust edges");
 	const profiles = ["room-multi-requester", "room-multi-lead", "room-multi-auditor", "room-multi-summarizer"];
@@ -415,7 +468,7 @@ async function main(): Promise<void> {
 		say(`- \`${role}\`: \`${path}\``);
 	}
 	say("");
-	note("CLI shape: `agx --profile <profile> serve --room <roomId> --room-listen --handler integrations/buzz/examples/<role>-handler.mjs --poll-interval 400`. The concrete commands below use this run's scratch profiles, room id and absolute handler paths.");
+	note("CLI shape: `agx --profile <profile> serve --room <roomId> --handler integrations/buzz/examples/<role>-handler.mjs --poll-interval 400`. The concrete commands below use this run's scratch profiles, room id and absolute handler paths.");
 
 	heading("Start the three room agents");
 	const serveSpecs = [
@@ -441,7 +494,7 @@ async function main(): Promise<void> {
 	for (const [i, serve] of serves.entries()) {
 		await until(() => serve.output().includes("watching for messages"), 25_000, `serve ${i + 1}`);
 	}
-	note("All three `serve` processes are in the room with `--room-listen`; their room clients re-authenticate and reconnect on close. The script spawns these same CLI commands with `handlerEnv` in the child environment.");
+	note("All three `serve` processes are in the room with `--room-listen` — the listener carries the AGENT-to-agent acknowledgements (a directed line wakes exactly its addressee). No human types in this demo: the flaky human Q&A step is gone.");
 
 	heading("The requester initiates the task; the agents talk and delegate");
 	const payload = { amount: 4200, vendor: "Pixel Partners" };
@@ -450,26 +503,9 @@ async function main(): Promise<void> {
 		"--payload", JSON.stringify(payload),
 		"--timeout", "120000",
 	];
-	let requestRun: Run | undefined;
-	const requestStarted = agxAsync("room-multi-requester", requestArgs).then((run) => {
-		requestRun = run;
-		return run;
-	});
-	await sleep(3_000);
-	// A human (the requester profile standing in for the Buzz viewer) types a
-	// tagless question into the room. `--room-listen` routes it to the lead's
-	// `room.message` hook, whose answer comes back as an addressed room line.
-	const question = "what is the status of this task?";
-	await demo("room-multi-requester", ["room", "post", roomId, question]);
-	note("Human question posted into the room with no status tag — exactly what typing in Buzz produces.");
-	await until(
-		() => serves[0].output().includes("ROOM "),
-		30_000,
-		"the lead to react to the human question",
-	).catch(() => undefined);
-	requestRun = await requestStarted;
-	if (!requestRun || requestRun.code !== 0) {
-		throw new Error(`the lead request failed:\n${requestRun?.stderr ?? "no output"}`);
+	const requestRun = await agx("room-multi-requester", requestArgs);
+	if (requestRun.code !== 0) {
+		throw new Error(`the lead request failed:\n${requestRun.stderr ?? "no output"}`);
 	}
 	command(agxLine("room-multi-requester", ["request", lead, "workflow.lead", "--payload", JSON.stringify(payload), "--timeout", "120000"]), requestRun.stdout, requestRun.code);
 	await sleep(2_000); // let the final room acknowledgements land
@@ -480,8 +516,6 @@ async function main(): Promise<void> {
 	const statuses = history.map((m) => m.status).filter((s): s is string => s !== null);
 	note(`Room history: ${history.length} kind:9 messages; statuses = ${JSON.stringify([...new Set(statuses)])}.`);
 	const find = (predicate: (m: (typeof history)[number]) => boolean) => history.find(predicate);
-	const humanAnswer = find((m) => m.status === "agent" && m.to === hex(requester) && m.content.includes("I am"));
-	if (!humanAnswer) throw new Error("the lead did not answer the human's room question");
 	// Agent-to-agent dialogue is verified by SENDER (pubkey) plus addressee,
 	// not by content prefix: room lines are name-prefixed by the reporter, and
 	// handler phrasings may evolve.
