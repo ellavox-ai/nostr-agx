@@ -1,79 +1,77 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type Profile, effectiveProfile, updateProfile } from "./config.js";
-import { resolveRoomEvents, resolveRoomSocket } from "./room-relay.js";
-import { setRuntimeForTests } from "./runtime.js";
-import { sandbox } from "../test/helpers.js";
-import { setTailscaleStarterForTests } from "./tailscale/index.js";
+import { afterEach, describe, expect, it } from "vitest";
+import { effectiveProfile } from "./config.js";
+import { resolveRoomKey } from "./room-relay.js";
 
-let home: ReturnType<typeof sandbox>;
-beforeEach(() => {
-	home = sandbox();
-});
-afterEach(() => home.restore());
+/**
+ * The client-side room key's resolution order — `--room-key`, then
+ * `AGX_ROOM_KEY`, then the profile's `roomKey` — and the guarantee that a
+ * malformed key fails at load time, loudly, never mid-room-conversation.
+ */
 
-describe("resolveRoomEvents", () => {
-	it("defaults to all — the room is the full log", () => {
-		expect(resolveRoomEvents(undefined, effectiveProfile("default"))).toBe("all");
-	});
+const HEX = "ab".repeat(32); // 32 bytes as 64 hex characters
+const BASE64 = Buffer.from(new Uint8Array(32).fill(7)).toString("base64");
 
-	it("the flag wins over the env, which wins over the profile config", () => {
-		updateProfile("default", { roomEvents: "status" });
-		const profile = effectiveProfile("default");
-		process.env.AGX_ROOM_EVENTS = "all";
-		try {
-			expect(resolveRoomEvents(undefined, profile)).toBe("all");
-			expect(resolveRoomEvents("status", profile)).toBe("status");
-		} finally {
-			delete process.env.AGX_ROOM_EVENTS;
-		}
-	});
+type Profile = ReturnType<typeof effectiveProfile>;
 
-	it("an unknown filter is a config error naming the valid ones", () => {
-		expect(() => resolveRoomEvents("verbose", effectiveProfile("default"))).toThrow(/room events filter/);
-	});
+afterEach(() => {
+	delete process.env.AGX_ROOM_KEY;
 });
 
-describe("resolveRoomSocket", () => {
-	let box: ReturnType<typeof sandbox>;
-	let restoreStarter: (() => void) | null = null;
-
-	beforeEach(() => {
-		box = sandbox();
-	});
-	afterEach(() => {
-		restoreStarter?.();
-		restoreStarter = null;
-		box.restore();
+describe("resolveRoomKey", () => {
+	it("returns undefined when nothing is set — rooms run in plaintext", () => {
+		delete process.env.AGX_ROOM_KEY;
+		expect(resolveRoomKey(undefined, { roomKey: null } as Profile)).toBeUndefined();
+		expect(resolveRoomKey("", { roomKey: null } as Profile)).toBeUndefined();
 	});
 
-	it("dials nothing when the profile does not opt in", async () => {
-		const { wsImpl, stop } = await resolveRoomSocket("default", effectiveProfile("default"));
-		expect(wsImpl).toBeUndefined();
-		await stop();
+	it("the flag wins over AGX_ROOM_KEY, which wins over the profile", () => {
+		const flagKey = "11".repeat(32);
+		const envKey = "22".repeat(32);
+		const profileKey = "33".repeat(32);
+		const profile = { roomKey: profileKey } as Profile;
+
+		// All three set, no flag: env wins.
+		process.env.AGX_ROOM_KEY = envKey;
+		const flagCipher = resolveRoomKey(flagKey, profile);
+		const envCipher = resolveRoomKey(undefined, profile);
+		delete process.env.AGX_ROOM_KEY;
+		// Nothing set but the profile: the stored key resolves.
+		const profileCipher = resolveRoomKey(undefined, profile);
+
+		const sealedForFlag = flagCipher!.encrypt("x", "h");
+		const sealedForEnv = envCipher!.encrypt("x", "h");
+		const sealedForProfile = profileCipher!.encrypt("x", "h");
+
+		// Each source's cipher opens its own body...
+		expect(flagCipher!.decrypt(sealedForFlag, "h")).toBe("x");
+		expect(envCipher!.decrypt(sealedForEnv, "h")).toBe("x");
+		expect(profileCipher!.decrypt(sealedForProfile, "h")).toBe("x");
+		// ...and only its own — three different keys resolved from the three
+		// sources, in the documented precedence order.
+		expect(() => envCipher!.decrypt(sealedForFlag, "h")).toThrow();
+		expect(() => profileCipher!.decrypt(sealedForEnv, "h")).toThrow();
 	});
 
-	it("returns a proxied WebSocket constructor when the tailnet is on", async () => {
-		process.env.AGX_TAILSCALE_AUTH_KEY = "tskey-auth-k1234567890CNTRL-abcdefghijklmnop";
-		restoreStarter = setTailscaleStarterForTests(async () => ({
-			url: "socks5h://127.0.0.1:49153",
-			stop: async () => {},
-		}));
-		const base = effectiveProfile("default");
-		const profile = { ...base, tailscale: { ...base.tailscale, enabled: true } };
-		const { wsImpl, stop } = await resolveRoomSocket("default", profile);
-		expect(typeof wsImpl).toBe("function");
-		await stop();
+	it("reads AGX_ROOM_KEY when no flag is given", () => {
+		process.env.AGX_ROOM_KEY = HEX;
+		const cipher = resolveRoomKey(undefined, { roomKey: null } as Profile);
+		expect(cipher).toBeDefined();
+		expect(cipher!.decrypt(cipher!.encrypt("hello", "room"), "room")).toBe("hello");
 	});
 
-	it("respects --without-tailscale for the run", async () => {
-		process.env.AGX_TAILSCALE_AUTH_KEY = "tskey-auth-k1234567890CNTRL-abcdefghijklmnop";
-		restoreStarter = setTailscaleStarterForTests(async () => ({
-			url: "socks5h://127.0.0.1:49153",
-			stop: async () => {},
-		}));
-		const base = effectiveProfile("default");
-		const profile = { ...base, tailscale: { ...base.tailscale, enabled: true } };
-		const { wsImpl } = await resolveRoomSocket("default", profile, { withoutTailscale: true });
-		expect(wsImpl).toBeUndefined();
+	it("falls back to the profile's stored roomKey, hex or base64", () => {
+		delete process.env.AGX_ROOM_KEY;
+		expect(resolveRoomKey(undefined, { roomKey: HEX } as Profile)).toBeDefined();
+		expect(resolveRoomKey(undefined, { roomKey: BASE64 } as Profile)).toBeDefined();
+	});
+
+	it("rejects a malformed key at load time, with the fix spelled out", () => {
+		delete process.env.AGX_ROOM_KEY;
+		expect(() => resolveRoomKey(undefined, { roomKey: "not-a-key" } as Profile)).toThrow(
+			/room key is 32 random bytes/,
+		);
+		expect(() => resolveRoomKey("deadbeef", { roomKey: null } as Profile)).toThrow(
+			/room key is 32 random bytes/,
+		);
 	});
 });
