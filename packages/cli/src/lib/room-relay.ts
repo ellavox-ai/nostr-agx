@@ -1,10 +1,11 @@
-import { BuzzClient, type BuzzClientOptions, type TlsCa } from "@nostr-agx/buzz";
+import { BuzzClient, aesRoomCipher, decodeRoomKey, type BuzzClientOptions, type RoomCipher, type TlsCa } from "@nostr-agx/buzz";
 import { createProxyWebSocket, resolveRelayProxy } from "@nostr-agx/nostr";
 import type { AgxSigner } from "@nostr-agx/nostr";
 import { existsSync, readFileSync } from "node:fs";
 import { type Profile, effectiveProfile } from "./config.js";
 import { configError } from "./errors.js";
 import type { RoomEvents } from "./room-reporter.js";
+import { rememberSecret } from "./secrets.js";
 import { HANDSHAKE_TIMEOUT_MS, withHandshakeTimeout } from "./transport.js";
 import { tailscaleRelayProxyForProfile } from "./tailscale/index.js";
 
@@ -69,6 +70,35 @@ export function resolveRoomEvents(flag: string | undefined, profile: Profile): R
 	return value;
 }
 
+/**
+ * The client-side room cipher (BYO key). Precedence: an explicit `--room-key`,
+ * the `AGX_ROOM_KEY` environment variable, then the profile's `roomKey` config
+ * key. The key is generated OUTSIDE Buzz and shared out-of-band with every
+ * member that must read the room; it seals kind:9 bodies before they reach the
+ * relay and is never sent to it, so the relay operator cannot read a sealed
+ * body. A human who needs visibility gets it from an agent that holds the key,
+ * reporting onward through the agent's own channels (Slack, email, …).
+ *
+ * Returns `undefined` when nothing is set: rooms then run in plaintext. A
+ * malformed key fails here, at load time — never mid-conversation. The value
+ * is remembered for redaction before anything else can print it.
+ */
+export function resolveRoomKey(flag: string | undefined, profile: Profile): RoomCipher | undefined {
+	const value = flag ?? process.env.AGX_ROOM_KEY ?? profile.roomKey;
+	if (value === undefined || value === null || value === "") {
+		return undefined;
+	}
+	rememberSecret(value);
+	try {
+		return aesRoomCipher(decodeRoomKey(value));
+	} catch (error) {
+		throw configError(
+			`The room encryption key is malformed: ${error instanceof Error ? error.message : String(error)}`,
+			"Generate one with: agx room keygen\n  Then give every member the same key:\n    export AGX_ROOM_KEY=<key>   (or: agx config set roomKey <key>)",
+		);
+	}
+}
+
 /** The room socket for this profile. When the profile runs on the tailnet
  * (`tailscale.enabled`, possibly per-run flags), the room relay is dialed
  * through the bundled tsnet SOCKS5 proxy — the same discipline the payload
@@ -96,12 +126,14 @@ export async function resolveRoomSocket(
 /**
  * Connect a {@link BuzzClient} to this profile's Buzz relay. The NIP-42
  * challenge is answered inside `connect()`, so a caller that awaits it is
- * authenticated and can publish. The caller owns `client.close()`.
+ * authenticated and can publish. The caller owns `client.close()`. A `key`
+ * (hex or base64, `agx room keygen` shape) arms client-side room encryption:
+ * every kind:9 body this client sends is sealed and every inbound one opened.
  */
 export async function connectRoomRelay(
 	profileName: string,
 	signer: AgxSigner,
-	options?: { relay?: string; ca?: string; wsImpl?: BuzzClientOptions["wsImpl"] },
+	options?: { relay?: string; ca?: string; key?: string; wsImpl?: BuzzClientOptions["wsImpl"] },
 ): Promise<{ client: BuzzClient; relayUrl: string }> {
 	const profile = effectiveProfile(profileName);
 	const relayUrl = resolveRoomRelayUrl(options?.relay, profile);
@@ -110,6 +142,7 @@ export async function connectRoomRelay(
 		signer,
 		reconnect: false,
 		ca: loadRoomCa(options?.ca, profile),
+		roomCipher: resolveRoomKey(options?.key, profile),
 		wsImpl: options?.wsImpl,
 	});
 	await client.connect();

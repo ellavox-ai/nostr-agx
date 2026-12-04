@@ -2,6 +2,7 @@ import type { AgxLogger } from "@nostr-agx/core";
 import { normalizePubkey } from "@nostr-agx/nostr";
 import { type Event, type EventTemplate } from "nostr-tools";
 import { randomUUID } from "node:crypto";
+import { isEncryptedRoomText, type RoomCipher } from "./cipher.js";
 import type { BuzzClient } from "./client.js";
 
 /**
@@ -24,6 +25,12 @@ import type { BuzzClient } from "./client.js";
  *
  * Kinds the relay emits that clients read: kind 39000 (group metadata discovery,
  * written relay-side) and kind 9000-adjacent membership notices.
+ *
+ * Client-side encryption (BYO key): a client built with a `roomCipher` seals
+ * every kind:9 body BEFORE publish and opens inbound ones. The relay — and its
+ * operator — only ever relay ciphertext; the key never travels. Bodies that
+ * will not open (no key configured, a key that does not match) are delivered
+ * as received with `undecryptable` set, never dropped.
  */
 
 /** Kind 9007 — create group. */
@@ -56,6 +63,10 @@ export interface RoomMessage {
 	/** Addressed recipient (hex pubkey), when tagged — an agent-to-agent line. */
 	to: string | null;
 	createdAt: number;
+	/** The body was sealed and this client could not open it — no key is
+	 * configured, or the key did not match. `content` is the ciphertext as
+	 * received; the message is never dropped. */
+	undecryptable?: boolean;
 }
 
 /** What a kind:9000's OK reported per participant (Buzz's `members:` JSON). */
@@ -223,11 +234,14 @@ export function parseMembersReport(message: string): StaffReport {
 	return report;
 }
 
-/** Reduce a kind:9 event to a {@link RoomMessage}. */
-export function toRoomMessage(event: Event): RoomMessage {
+/** Reduce a kind:9 event to a {@link RoomMessage}, opening a sealed body when
+ * a cipher is given. The room's own `h` tag rides as the cipher's AAD — the
+ * tags are signature-verified, so a body moved to another room fails its
+ * unseal and arrives `undecryptable` instead of misleading. */
+export function toRoomMessage(event: Event, cipher?: RoomCipher): RoomMessage {
 	const tagValue = (name: string): string | null =>
 		event.tags.find((t) => t[0] === name && typeof t[1] === "string")?.[1] ?? null;
-	return {
+	const message: RoomMessage = {
 		eventId: event.id,
 		pubkey: event.pubkey,
 		content: event.content,
@@ -237,6 +251,25 @@ export function toRoomMessage(event: Event): RoomMessage {
 		to: tagValue("to"),
 		createdAt: event.created_at,
 	};
+	return openRoomMessage(message, cipher);
+}
+
+/** Open {@link message}'s body when it is sealed: a matching cipher decrypts
+ * it; no cipher (or a mismatched one) leaves the ciphertext standing with
+ * `undecryptable` set. A plaintext body is returned untouched — rooms may mix
+ * encrypted and plain senders while they migrate. */
+function openRoomMessage(message: RoomMessage, cipher?: RoomCipher): RoomMessage {
+	if (!isEncryptedRoomText(message.content)) {
+		return message;
+	}
+	if (!cipher) {
+		return { ...message, undecryptable: true };
+	}
+	try {
+		return { ...message, content: cipher.decrypt(message.content, message.h || undefined) };
+	} catch {
+		return { ...message, undecryptable: true };
+	}
 }
 
 // -------------------------------------------------------------- lifecycle
@@ -315,7 +348,10 @@ export async function staffRoom(
 
 /**
  * Post a coordination/status message (kind 9, `#h` required). The text must
- * never be a task envelope — see {@link assertNotTaskEnvelope}.
+ * never be a task envelope — see {@link assertNotTaskEnvelope}. When the
+ * client carries a {@link RoomCipher}, the body is sealed client-side before
+ * publish: the relay relays ciphertext and the room id stays as AAD, so the
+ * operator learns that something was said, never what.
  */
 export async function postStatus(
 	client: BuzzClient,
@@ -332,11 +368,12 @@ export async function postStatus(
 	if (params.to !== undefined) {
 		tags.push(["to", participantToHex(params.to)]);
 	}
+	const content = client.roomCipher ? client.roomCipher.encrypt(params.text, params.h) : params.text;
 	const template: EventTemplate = {
 		kind: ROOM_CHAT_KIND,
 		created_at: nowSec(),
 		tags,
-		content: params.text,
+		content,
 	};
 	const ok = await client.publish(template);
 	return { ok: ok.ok, eventId: ok.eventId, message: ok.message };
@@ -373,7 +410,7 @@ export function subscribeRoom(
 		{ kinds: [ROOM_CHAT_KIND], "#h": [params.h] },
 		{
 			onevent: (event) => {
-				void params.onMessage(toRoomMessage(event));
+				void params.onMessage(toRoomMessage(event, client.roomCipher));
 			},
 			onclosed: params.onClosed,
 		},
@@ -383,11 +420,12 @@ export function subscribeRoom(
 
 /**
  * Read a room's stored status messages (kind 9, `#h`-scoped), oldest first.
+ * Sealed bodies open under the client's cipher, the same as live ones.
  */
 export async function readRoomHistory(client: BuzzClient, h: string): Promise<RoomMessage[]> {
 	const events = await client.query({ kinds: [ROOM_CHAT_KIND], "#h": [h], limit: 500 });
 	return events
-		.map(toRoomMessage)
+		.map((event) => toRoomMessage(event, client.roomCipher))
 		.sort((a, b) => a.createdAt - b.createdAt || a.eventId.localeCompare(b.eventId));
 }
 

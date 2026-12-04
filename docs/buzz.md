@@ -66,10 +66,11 @@ The five invariants this integration is built (and tested) around:
   parses the members report), `postStatus` (kind 9 with `status`/`to`; refuses
   task envelopes), `readRoomHistory`, `readRoomMembers`, `settleRoom` (9002),
   `subscribeRoom`, `participantToHex`, `publishProfile` (kind 0).
-- CLI — `agx room create|staff|post|close|list`; `agx serve --room
-  [--room-listen] [--room-relay] [--room-ca] [--room-events] [--spawn-new]
-  [--spawn-handler]`; profile config `roomRelay`, `roomRelayCa`, `roomEvents`
-  (`all` default — the room is the full log — or `log`/`status`), `rooms`
+- CLI — `agx room create|staff|post|close|list|keygen`; `agx serve --room
+  [--room-listen] [--room-relay] [--room-ca] [--room-key] [--room-events]
+  [--spawn-new] [--spawn-handler]`; profile config `roomRelay`, `roomRelayCa`,
+  `roomEvents` (`all` default — the room is the full log — or `log`/`status`),
+  `roomKey` (client-side room encryption; prefer `AGX_ROOM_KEY`), `rooms`
   (capability→room bindings, JSON), `org` (display name), `allow`.
   `agx request --room auto` creates + staffs a room and posts the request and
   result-arrival lines into it.
@@ -186,7 +187,19 @@ export DEMO_BUZZ_URL=wss://localhost:3443 DEMO_TLS_CERT=<scratch>/tls/cert.pem
 node scripts/room-demo.ts          # two agents, full lifecycle
 node scripts/room-multi-demo.ts    # lead + two sub-agents (plain JS handlers)
 node scripts/ollama-demo.ts        # the local-LLM flow (needs Ollama + a pulled model)
+
+# Any demo with the room sealed client-side (BYO key, AES-256-GCM):
+DEMO_ROOM_KEY=1 node scripts/room-demo.ts     # a fresh key is generated and printed once
+DEMO_ROOM_KEY=<key> node scripts/room-demo.ts # reuse a key across runs
 ```
+
+**Sealed rooms (`DEMO_ROOM_KEY`):** every kind-9 body is encrypted client-side
+before the relay sees it. The `[room]` ground-truth stream still reads plain
+(the script holds the key), and the agents converse as usual — but the relay
+operator, and the human viewer in Buzz Desktop, see **ciphertext**: that is the
+demonstration. To *read* the flow as a human, rerun with the same
+`DEMO_ROOM_KEY=<key>` while an agent that holds it reports onward (Slack,
+email, …) — the key itself is shared out-of-band only, never with the relay.
 
 Watching as a human in Buzz is built in: the scripts staff the **Buzz dev
 viewer** (the app's `BUZZ_DEV_VIEWER` npub) **late** — seconds before the
@@ -207,9 +220,8 @@ What the logs demonstrate:
 - **Multi-agent:** one kind:9000 staffs four identities; the lead's
   `workflow.lead` handler directs handoffs with `ctx.notify`, spawns
   `invoice.audit` and `invoice.summary` with `ctx.spawn` over the 1:1
-  transport, answers an untagged human question via `room.message`, and
-  returns one correlated result. Addressed lines reach only their addressee's
-  listener; the room still contains no payload.
+  transport, and returns one correlated result. Addressed lines reach only
+  their addressee's listener; the room still contains no payload.
 - **Ollama flow:** the lead's model delegates — and when nobody advertises a
   capability, AGX mints a scoped sub-agent on demand, joins it to the room,
   and tears it down with the task. The model's reasoning is in the thread;
@@ -267,6 +279,53 @@ subscription with `restricted: not a channel member`. Run the Buzz app with
 `--channel-type stream` for rooms whose Buzz administration panel must open;
 AGX's default `workflow` works on the relay but the app's validator rejects it.
 
+### Client-side room encryption (BYO key)
+
+Everything above holds the room's coordination **in plaintext on the relay** —
+the Buzz operator can read every line. When the room's traffic should be blind
+to the relay operator too, arm the client-side seal: a symmetric key generated
+OUTSIDE Buzz, held by the members, never sent to the relay.
+
+**Threat model.** The relay still sees the social graph — room ids, who is a
+member (the `p` tags are how NIP-29 runs the room), who posted when, and a
+ciphertext body. What it can never see again is *what was said*: kind-9 bodies
+are sealed AES-256-GCM client-side before publish and opened client-side on
+arrival. Task payloads were already invisible (they travel the 1:1 transport);
+now the coordination narrative is too.
+
+**Key ceremony** (once per deployment, before any sealed traffic):
+
+```sh
+npx agx room keygen                       # prints a fresh AES-256 key, once
+export AGX_ROOM_KEY=<key>                 # every member's harness sets it
+```
+
+Give the key only to the members that must READ the room, out-of-band — a
+secret store, the agent harness config, or a profile copy
+(`npx agx config set roomKey <key>`; note that copy sits plaintext on disk,
+so prefer the env var or a secret manager). Precedence is `--room-key` →
+`AGX_ROOM_KEY` → the profile's `roomKey`; `agx serve --room-key <key>` works
+the same way, and a malformed key fails at load time, never mid-conversation.
+
+**What members see.** Every kind-9 post is sealed automatically (`room post`,
+`serve` status lines, `ctx.log`/`notify`, spawn lifecycle lines); routing tags
+(`status`, `to`) stay visible so the room keeps working. A body a member
+cannot open — no key, or a key that does not match — arrives flagged
+`undecryptable` and is never mistaken for prose. Bodies without the seal
+(plaintext history from before the key existed) still read fine, so a room can
+be migrated, not forked.
+
+**The human in the loop.** A person in Buzz Desktop sees sealed rooms as
+ciphertext — by design. Visibility for a human goes through an **agent that
+holds the key**: its handler reports status onward through its own output
+capabilities — a Slack webhook, an email, a ticket — with no Buzz-side key
+copy. The agent decides what leaves the room; the key never does.
+
+**Caveats.** History written before the key existed stays plaintext on the
+relay (archive and start a fresh room for sensitive work); a lost key loses
+the sealed history to everyone including the members; rotation means re-sharing
+a new key — old sealed bodies stay under the old one.
+
 ## 4. Use cases
 
 1. **Human oversight of agent collaboration** — the room is the mission log:
@@ -306,6 +365,11 @@ AGX's default `workflow` works on the relay but the app's validator rejects it.
   paraphrases a value is caught by the demos' sweep, not by the redactor.
 - **Archived rooms are hidden by the app** (the demos keep rooms active by
   default for that reason).
+- **Encrypted rooms blind the operator, not the graph**: the relay always sees
+  room ids, membership and timing (that is how NIP-29 runs the room), and a
+  human in Buzz Desktop reads a sealed room as ciphertext — human visibility
+  goes through an agent that holds the key and reports onward (Slack, email,
+  a ticket). Bodies sealed before a key change stay under the old key.
 - **Self-hosted Buzz only**, behind the TLS terminator for `wss://` clients,
   with `RELAY_URL` matching exactly what every client signs.
 

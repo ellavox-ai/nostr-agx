@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -216,4 +217,61 @@ describe.skipIf(!existsSync(AGX))("room lifecycle e2e", () => {
 			expect(auth.kind).toBe(22242);
 		}
 	}, 15_000);
+
+	it("client-side encryption: the relay holds sealed bodies it cannot read", async () => {
+		const owner = "e2e-enc-owner";
+		await newAgentProfile(owner);
+		const profileKey = randomBytes(32).toString("hex");
+
+		// `room keygen` prints a key in the shape every member sets out-of-band.
+		const generated = await agx("--profile", owner, "--json", "room", "keygen");
+		expect(generated.code, generated.stderr).toBe(0);
+		const generatedKey = (JSON.parse(generated.stdout) as { roomKey: string }).roomKey;
+		expect(generatedKey).toMatch(/^[0-9a-f]{64}$/);
+
+		// The profile path (config set) and the flag path (--room-key) both arm
+		// the seal — a member's harness would use the env var, same resolver.
+		expect((await agx("--profile", owner, "config", "set", "roomKey", profileKey)).code).toBe(0);
+		const created = await agx("--profile", owner, "--json", "room", "create", "t-enc", "--topic", "enc");
+		expect(created.code, created.stderr).toBe(0);
+		const { roomId } = JSON.parse(created.stdout) as { roomId: string };
+
+		const posted = await agx(
+			"--profile",
+			owner,
+			"room",
+			"post",
+			roomId,
+			"sealed: the auditor approved invoice 42",
+			"--status",
+			"working",
+		);
+		expect(posted.code, posted.stderr).toBe(0);
+		const flagged = await agx(
+			"--profile",
+			owner,
+			"room",
+			"post",
+			roomId,
+			"sealed under the flag's key instead",
+			"--room-key",
+			generatedKey,
+		);
+		expect(flagged.code, flagged.stderr).toBe(0);
+
+		// What the relay holds for this room: ciphertext both times — the
+		// plaintext appears NOWHERE in what the operator can read — while the
+		// routing tags it needs stay intact.
+		const sealed = relay
+			.storedEvents()
+			.filter((e) => e.kind === 9 && e.tags.some((t) => t[0] === "h" && t[1] === roomId));
+		expect(sealed).toHaveLength(2);
+		for (const event of sealed) {
+			expect(event.content.startsWith("agx-enc:v1:")).toBe(true);
+			expect(event.content).not.toContain("auditor approved");
+			expect(event.content).not.toContain("flag's key");
+		}
+		expect(sealed[0]?.tags).toContainEqual(["h", roomId]);
+		expect(sealed[0]?.tags).toContainEqual(["status", "working"]);
+	}, 30_000);
 });

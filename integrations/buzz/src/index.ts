@@ -13,6 +13,16 @@ export {
 	type TlsCa,
 } from "./client.js";
 export {
+	aesRoomCipher,
+	decodeRoomKey,
+	encodeRoomKey,
+	generateRoomKey,
+	isEncryptedRoomText,
+	ROOM_CIPHER_PREFIX,
+	ROOM_KEY_BYTES,
+	type RoomCipher,
+} from "./cipher.js";
+export {
 	ROOM_CHAT_KIND,
 	ROOM_CREATE_KIND,
 	ROOM_DISCOVERY_KIND,

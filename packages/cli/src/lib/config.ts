@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
+import { decodeRoomKey } from "@nostr-agx/buzz";
 import {
 	type CredentialEntry,
 	type CredentialSource,
@@ -116,6 +117,13 @@ export const profileSchema = z.object({
 	 * trace); `log` drops the debug trace; `status` is the lifecycle only.
 	 * The `rooms` bindings can override this per room. */
 	roomEvents: z.enum(["all", "log", "status"]).nullable().default(null),
+	/** Client-side room encryption key (AES-256, hex or base64) shared by this
+	 * profile's Buzz rooms. It seals kind:9 bodies before they reach the relay
+	 * and is NEVER sent to it — the relay operator cannot read sealed bodies.
+	 * Prefer the AGX_ROOM_KEY environment variable or a secret store: this
+	 * on-disk copy sits beside the profile in plain text. Null = rooms run in
+	 * plaintext. */
+	roomKey: z.string().nullable().default(null),
 	/** Local room bindings: capability → Buzz room. Local-first policy — a
 	 * binding never crosses the wire; serve consults it per task when `--room`
 	 * is not given. All bindings use the profile's `roomRelay`. */
@@ -288,6 +296,10 @@ export function effectiveProfile(name: string): Profile {
 		relays: process.env.AGX_RELAY
 			? process.env.AGX_RELAY.split(",").map((r) => r.trim())
 			: stored.relays,
+		// Client-side room encryption (BYO key): env first, then the stored
+		// key. Resolved to a cipher at use time (lib/room-relay.ts) and never
+		// printed — `config show` masks it like any other secret.
+		roomKey: process.env.AGX_ROOM_KEY ?? stored.roomKey,
 		tailscale: {
 			...stored.tailscale,
 			// Per-run opt-in/out, without rewriting the profile.
@@ -561,6 +573,7 @@ const SETTABLE = [
 	"roomRelay",
 	"roomRelayCa",
 	"roomEvents",
+	"roomKey",
 	"rooms",
 	"org",
 	"nip05",
@@ -619,6 +632,21 @@ export function coerceSettableValue(
 			throw usageError(`"${value}" is not a room events filter.`, "Use all, log or status (null clears)");
 		}
 		return { roomEvents: parsed.data };
+	}
+	if (key === "roomKey") {
+		if (value === "null" || value === "") {
+			return { roomKey: null };
+		}
+		// A bad key must fail at set time, not at the first room post.
+		try {
+			decodeRoomKey(value);
+		} catch (error) {
+			throw usageError(
+				`"${value}" is not a room encryption key: ${error instanceof Error ? error.message : String(error)}.`,
+				"Generate one with: agx room keygen\n  (null clears the key — rooms then run in plaintext)",
+			);
+		}
+		return { roomKey: value.trim() };
 	}
 	return { [key]: value } as Partial<Profile>;
 }
