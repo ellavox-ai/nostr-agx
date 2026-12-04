@@ -48,6 +48,7 @@ import { relayCommand } from "./commands/relay.js";
 import {
 	roomCloseCommand,
 	roomCreateCommand,
+	roomKeygenCommand,
 	roomListCommand,
 	roomPostCommand,
 	roomStaffCommand,
@@ -827,6 +828,7 @@ export function buildProgram(): Command {
 		.option("--status <word>", "machine-readable status word, tagged as `status`")
 		.option("--relay <url>", "the Buzz relay (default: the profile's roomRelay)")
 		.option("--ca <path>", "PEM file to trust for a wss:// relay with a private CA (default: the profile's roomRelayCa)")
+		.option("--room-key <key>", "seal the body client-side (AES-256; default: AGX_ROOM_KEY, then the profile's roomKey — every member needs the same key, the relay never gets it)")
 		.action((channelId, message, options) =>
 			roomPostCommand(channelId, message, withGlobals(options)),
 		);
@@ -841,6 +843,12 @@ export function buildProgram(): Command {
 		.description("list this profile's task↔room mappings and their states")
 		.option("--full-ids", "print full channel ids")
 		.action((options) => roomListCommand(withGlobals(options)));
+	room
+		.command("keygen")
+		.description(
+			"generate a fresh AES-256 room key (client-side encryption the relay cannot read); share it out-of-band with the room's members only",
+		)
+		.action((options) => roomKeygenCommand(withGlobals(options)));
 
 	// ------------------------------------------------------------ tailscale
 

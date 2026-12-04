@@ -1,6 +1,8 @@
 import {
 	assertNotTaskEnvelope,
 	createRoom,
+	encodeRoomKey,
+	generateRoomKey,
 	postStatus,
 	settleRoom,
 	staffRoom,
@@ -48,6 +50,9 @@ export interface RoomPostOptions {
 	status?: string;
 	ca?: string;
 	relay?: string;
+	/** Client-side room encryption key (hex/base64). Default: AGX_ROOM_KEY,
+	 * then the profile's roomKey. The relay never sees it. */
+	key?: string;
 }
 
 export interface RoomCloseOptions {
@@ -219,7 +224,7 @@ export async function roomPostCommand(
 	}
 
 	const socket = await resolveRoomSocket(profileName, effectiveProfile(profileName));
-	const { client } = await connectRoomRelay(profileName, identity.signer, { relay: options.relay, ca: options.ca, wsImpl: socket.wsImpl });
+	const { client } = await connectRoomRelay(profileName, identity.signer, { relay: options.relay, ca: options.ca, key: options.key, wsImpl: socket.wsImpl });
 	try {
 		const posted = await postStatus(client, {
 			h: record.channelId,
@@ -284,6 +289,31 @@ export function roomListCommand(options: RoomListOptions): void {
 		room.roomState,
 	]);
 	table(rows, ["room", "name", "task", "members", "task", "room"]);
+}
+
+export interface RoomKeygenOptions {
+	profile?: string;
+}
+
+/**
+ * Generate a fresh AES-256 room key (BYO encryption, generated outside Buzz)
+ * and print it once. The key is shared OUT-OF-BAND — an env var, a secret
+ * store, or the agent harness config — with every member that must read the
+ * room. It is never sent to the relay: the relay operator relays ciphertext
+ * and cannot read a sealed body. A human who needs visibility does not get
+ * the key; an agent that holds it reports onward (Slack, email, a ticket) as
+ * its output capabilities allow.
+ */
+export function roomKeygenCommand(_options: RoomKeygenOptions = {}): void {
+	const key = encodeRoomKey(generateRoomKey());
+	emitStdoutJson({ roomKey: key });
+	say("");
+	kv("room key", key);
+	say("");
+	say("Give this key only to the room's members, out-of-band. Each member sets it:");
+	say("  export AGX_ROOM_KEY=<key>                # preferred: env / secret store");
+	say("  agx config set roomKey <key>             # on-disk profile copy (plaintext)");
+	say("Serve picks it up the same way; the relay operator never needs it.");
 }
 
 function unknownRoom(channelId: string): AgxCliError {
