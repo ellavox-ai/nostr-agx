@@ -2,6 +2,7 @@ import type { AgxLogger } from "@nostr-agx/core";
 import { type AgxSigner } from "@nostr-agx/nostr";
 import { type Event, type EventTemplate, type Filter, getEventHash, verifyEvent } from "nostr-tools";
 import WebSocket from "ws";
+import type { RoomCipher } from "./cipher.js";
 
 /**
  * A WebSocket client for a self-hosted Buzz relay.
@@ -80,6 +81,12 @@ export interface BuzzClientOptions {
 	ca?: TlsCa;
 	/** Reconnect on close (default true). */
 	reconnect?: boolean;
+	/** Client-side room encryption (BYO key). Held for the room layer, which
+	 * seals kind:9 bodies before publish and opens inbound ones; this client
+	 * itself never interprets it. The key is generated out-of-band and is
+	 * never sent to the relay — with a cipher set, the relay only ever relays
+	 * ciphertext. */
+	roomCipher?: RoomCipher;
 }
 
 type SocketLike = {
@@ -190,6 +197,9 @@ interface ActiveSubscription {
  */
 export class BuzzClient {
 	readonly url: string;
+	/** The room cipher, when this client was built with one. Read by the room
+	 * layer (`room.ts`); see {@link BuzzClientOptions.roomCipher}. */
+	readonly roomCipher: RoomCipher | undefined;
 	private readonly signer: AgxSigner;
 	private readonly logger: AgxLogger | undefined;
 	private readonly wsImpl: unknown;
@@ -220,6 +230,7 @@ export class BuzzClient {
 
 	constructor(options: BuzzClientOptions) {
 		this.url = options.url;
+		this.roomCipher = options.roomCipher;
 		this.signer = options.signer;
 		this.logger = options.logger;
 		this.wsImpl = options.wsImpl ?? WebSocket;
