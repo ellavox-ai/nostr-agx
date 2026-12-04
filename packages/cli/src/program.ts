@@ -564,6 +564,10 @@ export function buildProgram(): Command {
 		)
 		.option("--room-ca <path>", "PEM file to trust for a wss:// room relay with a private CA (default: the profile's roomRelayCa)")
 		.option(
+			"--room-key <key>",
+			"seal room bodies client-side (AES-256; default: AGX_ROOM_KEY, then the profile's roomKey — every member needs the same key, the relay never gets it)",
+		)
+		.option(
 			"--room-listen",
 			"with --room: also listen for human-typed messages and answer through the handler's `room.message` hook",
 		)

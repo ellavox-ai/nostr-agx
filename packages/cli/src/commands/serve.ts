@@ -33,7 +33,7 @@ import {
 	type ActivitySink,
 	type HandlerActivityContext,
 } from "../lib/activity.js";
-import { loadRoomCa, resolveRoomEvents, resolveRoomRelayUrl } from "../lib/room-relay.js";
+import { loadRoomCa, resolveRoomEvents, resolveRoomKey, resolveRoomRelayUrl } from "../lib/room-relay.js";
 import {
 	capabilitiesToServe,
 	noTasksConflicts,
@@ -118,6 +118,10 @@ export interface ServeOptions {
 	roomEvents?: string;
 	/** PEM file to trust for a wss:// room relay with a private CA. */
 	roomCa?: string;
+	/** Client-side room encryption key (hex/base64, `agx room keygen` shape).
+	 * Seals every kind:9 body this serve posts and opens inbound ones; the
+	 * relay never sees the key. Default: AGX_ROOM_KEY, then roomKey. */
+	roomKey?: string;
 	/**
 	 * Also LISTEN to the room: human-typed messages (prose without a `status`
 	 * tag, not the serve's own) are handed to the handler module's reserved
@@ -332,6 +336,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			url: roomRelayUrl,
 			signer: identity.signer,
 			ca: loadRoomCa(options.roomCa, profile),
+			roomCipher: resolveRoomKey(options.roomKey, profile),
 			// On the tailnet the room relay is dialed through the SAME proxied
 			// WebSocket the payload transport uses — one tsnet node, one route.
 			wsImpl: transport.webSocket,
@@ -373,6 +378,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 					url: roomRelayUrl,
 					signer: identity.signer,
 					ca: loadRoomCa(options.roomCa, profile),
+					roomCipher: resolveRoomKey(options.roomKey, profile),
 					wsImpl: transport.webSocket,
 				});
 				roomClients.push(bindingClient);
@@ -717,6 +723,12 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 				}
 				const npub = toDisplayNpub(message.pubkey);
 				say("");
+				if (message.undecryptable) {
+					// A sealed body this serve cannot open: never shown to the
+					// handler (ciphertext is not prose), never echoed as noise.
+					say(`${kleur.cyan("ROOM ")} from ${shortNpub(npub)}  ${kleur.dim("[sealed — no room key, or a key that does not match]")}`);
+					return;
+				}
 				say(
 					`${kleur.cyan("ROOM ")} from ${shortNpub(npub)}  ${kleur.dim(neutralizeControls(message.content.slice(0, 120)))}`,
 				);
