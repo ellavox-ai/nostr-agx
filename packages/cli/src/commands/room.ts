@@ -50,9 +50,9 @@ export interface RoomPostOptions {
 	status?: string;
 	ca?: string;
 	relay?: string;
-	/** Client-side room encryption key (hex/base64). Default: AGX_ROOM_KEY,
-	 * then the profile's roomKey. The relay never sees it. */
-	key?: string;
+	/** Client-side room encryption key (hex/base64), from `--room-key`.
+	 * Default: AGX_ROOM_KEY, then the profile's roomKey. The relay never sees it. */
+	roomKey?: string;
 }
 
 export interface RoomCloseOptions {
@@ -224,7 +224,7 @@ export async function roomPostCommand(
 	}
 
 	const socket = await resolveRoomSocket(profileName, effectiveProfile(profileName));
-	const { client } = await connectRoomRelay(profileName, identity.signer, { relay: options.relay, ca: options.ca, key: options.key, wsImpl: socket.wsImpl });
+	const { client } = await connectRoomRelay(profileName, identity.signer, { relay: options.relay, ca: options.ca, key: options.roomKey, wsImpl: socket.wsImpl });
 	try {
 		const posted = await postStatus(client, {
 			h: record.channelId,

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { aesRoomCipher, decodeRoomKey, encodeRoomKey, generateRoomKey, ROOM_CIPHER_PREFIX } from "@nostr-agx/buzz";
 import { startMockBuzzRelay, type MockBuzzRelay } from "./mock-buzz-relay.js";
 
 /**
@@ -267,11 +268,49 @@ describe.skipIf(!existsSync(AGX))("room lifecycle e2e", () => {
 			.filter((e) => e.kind === 9 && e.tags.some((t) => t[0] === "h" && t[1] === roomId));
 		expect(sealed).toHaveLength(2);
 		for (const event of sealed) {
-			expect(event.content.startsWith("agx-enc:v1:")).toBe(true);
+			expect(event.content.startsWith(ROOM_CIPHER_PREFIX)).toBe(true);
 			expect(event.content).not.toContain("auditor approved");
 			expect(event.content).not.toContain("flag's key");
 		}
 		expect(sealed[0]?.tags).toContainEqual(["h", roomId]);
 		expect(sealed[0]?.tags).toContainEqual(["status", "working"]);
+
+		// WHICH key sealed each body — the flag's value must win, not fall back
+		// to the profile's. Each body opens ONLY under the key that sealed it
+		// (AAD binds it to the room's `h`), so this catches a dropped flag even
+		// though both bodies carry the same ciphertext prefix.
+		const first = aesRoomCipher(decodeRoomKey(profileKey)).decrypt(sealed[0]!.content, roomId);
+		expect(first).toBe("sealed: the auditor approved invoice 42");
+		const flaggedBody = aesRoomCipher(decodeRoomKey(generatedKey)).decrypt(sealed[1]!.content, roomId);
+		expect(flaggedBody).toBe("sealed under the flag's key instead");
+		// …and the profile's key does NOT open the flagged body.
+		expect(() => aesRoomCipher(decodeRoomKey(profileKey)).decrypt(sealed[1]!.content, roomId)).toThrow();
+	}, 30_000);
+
+	it("room post --room-key seals with the TYPED key even with no env and no profile key", async () => {
+		// The pure flag path: `start()` strips every AGX_* variable, and this
+		// profile has no roomKey config — the typed key is the ONLY key in play.
+		// A dropped flag would post plaintext, silently.
+		const owner = "e2e-flag-only";
+		await newAgentProfile(owner);
+		const key = encodeRoomKey(generateRoomKey());
+
+		const created = await agx("--profile", owner, "--json", "room", "create", "t-flag", "--topic", "flag");
+		expect(created.code, created.stderr).toBe(0);
+		const { roomId } = JSON.parse(created.stdout) as { roomId: string };
+
+		const posted = await agx("--profile", owner, "room", "post", roomId, "typed key only", "--room-key", key);
+		expect(posted.code, posted.stderr).toBe(0);
+
+		const stored = relay
+			.storedEvents()
+			.filter((e) => e.kind === 9 && e.tags.some((t) => t[0] === "h" && t[1] === roomId));
+		expect(stored).toHaveLength(1);
+		const body = stored[0]!.content;
+		// Sealed at all …
+		expect(body.startsWith(ROOM_CIPHER_PREFIX)).toBe(true);
+		expect(body).not.toContain("typed key only");
+		// …and under the TYPED key specifically.
+		expect(aesRoomCipher(decodeRoomKey(key)).decrypt(body, roomId)).toBe("typed key only");
 	}, 30_000);
 });
