@@ -110,6 +110,10 @@ The five invariants this integration is built (and tested) around:
   payload-isolation and journal verification, room left active by default).
 - Tests — an in-process mock Buzz relay plus a room E2E; unit suites for the
   activity layer, dispatch pick, reporter semantics and config keys.
+- **Agent guide** — [`docs/buzz-agent-guide.md`](buzz-agent-guide.md): a
+  step-by-step playbook an agent executes for its operator — transports,
+  the key ceremony, NIP-OA owner attestation, the room lifecycle, and a
+  read-only audit egress into Slack/email/….
 
 ## 1. Bring up the relay
 
