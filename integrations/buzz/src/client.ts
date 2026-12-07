@@ -3,6 +3,7 @@ import { type AgxSigner } from "@nostr-agx/nostr";
 import { type Event, type EventTemplate, type Filter, getEventHash, verifyEvent } from "nostr-tools";
 import WebSocket from "ws";
 import type { RoomCipher } from "./cipher.js";
+import { attestationAuthTag, type OwnerAttestation } from "./owner-attestation.js";
 
 /**
  * A WebSocket client for a self-hosted Buzz relay.
@@ -87,6 +88,13 @@ export interface BuzzClientOptions {
 	 * never sent to the relay — with a cipher set, the relay only ever relays
 	 * ciphertext. */
 	roomCipher?: RoomCipher;
+	/** NIP-OA owner attestation (see owner-attestation.ts): the OWNER
+	 * authorizes THIS agent key to publish under its own authorship. Carried
+	 * as an `auth` tag on the NIP-42 AUTH event (kind 22242), so a relay's
+	 * membership gate can admit the agent through its owner's membership —
+	 * no per-agent admission at the relay, room staffing governs the rest.
+	 * Reused on every (re)connect. */
+	ownerAttestation?: OwnerAttestation;
 }
 
 type SocketLike = {
@@ -207,6 +215,8 @@ export class BuzzClient {
 	private readonly reconnectEnabled: boolean;
 
 	private socket: SocketLike | null = null;
+	/** NIP-OA owner attestation (see BuzzClientOptions.ownerAttestation). */
+	private ownerAttestation?: OwnerAttestation;
 	/** The in-flight `connect()`, so concurrent callers await one dial. */
 	private connectPromise: Promise<void> | null = null;
 	/** Resolves the in-flight `connect()`. */
@@ -231,6 +241,7 @@ export class BuzzClient {
 	constructor(options: BuzzClientOptions) {
 		this.url = options.url;
 		this.roomCipher = options.roomCipher;
+		this.ownerAttestation = options.ownerAttestation;
 		this.signer = options.signer;
 		this.logger = options.logger;
 		this.wsImpl = options.wsImpl ?? WebSocket;
@@ -426,6 +437,9 @@ export class BuzzClient {
 			tags: [
 				["relay", this.url],
 				["challenge", challenge],
+				// NIP-OA owner attestation, when minted: the relay's membership
+				// gate can admit this agent through its owner's membership.
+				...(this.ownerAttestation ? [attestationAuthTag(this.ownerAttestation)] : []),
 			],
 			content: "",
 		};

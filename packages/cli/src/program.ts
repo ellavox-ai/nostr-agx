@@ -49,6 +49,7 @@ import {
 	roomCloseCommand,
 	roomCreateCommand,
 	roomKeygenCommand,
+	roomAttestCommand,
 	roomListCommand,
 	roomPostCommand,
 	roomStaffCommand,
@@ -853,6 +854,14 @@ export function buildProgram(): Command {
 			"generate a fresh AES-256 room key (client-side encryption the relay cannot read); share it out-of-band with the room's members only",
 		)
 		.action((options) => roomKeygenCommand(withGlobals(options)));
+	room
+		.command("attest")
+		.description(
+			"owner-attest THIS profile (NIP-OA): the owner profile signs a reusable credential this profile's room connections present on their NIP-42 AUTH, so the relay admits the agent through its owner's membership — no per-agent relay admission; room staffing governs the rest",
+		)
+		.option("--owner <profile>", "the owner profile (same AGX_HOME) whose membership backs this agent")
+		.option("--conditions <string>", "NIP-OA clauses, e.g. 'kind=9' (default) or 'kind=9&created_at<…' for a bounded lifetime; empty = any kind")
+		.action((options) => roomAttestCommand(withGlobals(options)));
 
 	// ------------------------------------------------------------ tailscale
 

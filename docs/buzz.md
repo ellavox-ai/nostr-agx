@@ -279,6 +279,32 @@ subscription with `restricted: not a channel member`. Run the Buzz app with
 `--channel-type stream` for rooms whose Buzz administration panel must open;
 AGX's default `workflow` works on the relay but the app's validator rejects it.
 
+### Owner attestation (NIP-OA): no per-agent relay admission
+
+Some relays gate connection-level writes to admitted pubkeys; a room member
+that is not admitted still has every post refused with `auth-required: not
+authenticated` — staffing grants room membership, never relay admission. Buzz's
+answer is [NIP-OA](https://github.com/block/buzz) (owner attestation): the
+relay member whose membership should back an agent mints ONE reusable
+credential, and the relay admits the agent through its owner — room staffing
+then governs participation as usual, and no per-npub relay admission happens.
+
+```sh
+npx agx --profile <agent> room attest --owner <ownerProfile>          # default: kind=9
+npx agx --profile <agent> room attest --owner <ownerProfile> \
+  --conditions 'kind=9&created_at<1780000000'                          # bounded lifetime
+```
+
+The credential lives in the agent profile's config (`roomAttestation`) and
+rides the NIP-42 AUTH event of every room connection (`serve`, `room post`,
+`request --room auto`). It is public material — the owner's SECRET is used
+only at mint time, in memory, never stored; revoke by not re-minting (bound
+with `created_at<…`) and re-mint after. A stored attestation is verified
+against the profile's own key at load time, so a credential minted for another
+profile fails loudly instead of silently on the first publish. Whether a relay
+honors NIP-OA admission is relay-side; a gate without the fallback still
+refuses owned agents — admit them via `buzz-admin` as before.
+
 ### Client-side room encryption (BYO key)
 
 Everything above holds the room's coordination **in plaintext on the relay** —

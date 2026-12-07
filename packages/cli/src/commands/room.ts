@@ -3,14 +3,16 @@ import {
 	createRoom,
 	encodeRoomKey,
 	generateRoomKey,
+	mintOwnerAttestation,
 	postStatus,
 	settleRoom,
 	staffRoom,
 	type StaffReport,
 } from "@nostr-agx/buzz";
-import { resolveProfileName } from "../lib/config.js";
-import { AgxCliError, EXIT } from "../lib/errors.js";
-import { loadIdentity } from "../lib/identity.js";
+import { toNpub } from "@nostr-agx/nostr";
+import { resolveProfileName, updateProfile } from "../lib/config.js";
+import { AgxCliError, EXIT, usageError } from "../lib/errors.js";
+import { loadIdentity, loadIdentityFile } from "../lib/identity.js";
 import { connectRoomRelay, resolveRoomRelayUrl, resolveRoomSocket } from "../lib/room-relay.js";
 import { emitStdoutJson, info, json, kv, say, table, warn } from "../lib/output.js";
 import { profileDir } from "../lib/paths.js";
@@ -314,6 +316,68 @@ export function roomKeygenCommand(_options: RoomKeygenOptions = {}): void {
 	say("  export AGX_ROOM_KEY=<key>                # preferred: env / secret store");
 	say("  agx config set roomKey <key>             # on-disk profile copy (plaintext)");
 	say("Serve picks it up the same way; the relay operator never needs it.");
+}
+
+export interface RoomAttestOptions {
+	profile?: string;
+	/** The owner profile (same AGX_HOME) whose membership backs this agent. */
+	owner?: string;
+	/** NIP-OA clauses, e.g. `kind=9` or `kind=9&created_at<1780000000`. */
+	conditions?: string;
+}
+
+/**
+ * Mint and store a NIP-OA owner attestation for THIS profile (docs/nips/
+ * NIP-OA.md in the Buzz checkout): `--owner <profile>` signs `nostr:agent-auth:
+ * <this pubkey>:<conditions>` and the credential is stored in this profile's
+ * config. Every room relay connection this profile makes then carries the tag
+ * on its NIP-42 AUTH event, so a relay's membership gate admits the agent
+ * through its owner's membership — no per-agent admission at the relay;
+ * `room staff` (room-level management) governs participation as usual.
+ *
+ * The attestation is a reusable PUBLIC credential: the owner's SECRET is used
+ * only here, in memory, and never stored — the stored value carries the
+ * owner's pubkey and the signature. Bounded lifetime: pass
+ * `created_at<...>` in the conditions and re-mint (revocation = stop minting).
+ */
+export function roomAttestCommand(options: RoomAttestOptions = {}): void {
+	const profileName = resolveProfileName(options.profile);
+	const ownerProfile = options.owner;
+	if (!ownerProfile) {
+		throw usageError(
+			"--owner is required: the profile whose membership backs this agent.",
+			"agx room attest --owner <ownerProfile> [--conditions kind=9]",
+		);
+	}
+	const agentIdentity = loadIdentity(profileName);
+	// The owner's SECRET is needed only to mint, in memory, and is never
+	// stored or printed — the credential carries the owner's pubkey + signature.
+	const ownerFile = loadIdentityFile(ownerProfile);
+	if (ownerFile.publicKey === agentIdentity.publicKey) {
+		throw usageError(
+			`Profile "${profileName}" and owner "${ownerProfile}" are the same key.`,
+			"NIP-OA forbids self-attestation: the owner must be a different profile (the relay member the agent belongs to).",
+		);
+	}
+	const conditions = options.conditions ?? "kind=9";
+	const attestation = mintOwnerAttestation(agentIdentity.publicKey, ownerFile.secretKeyHex, conditions);
+	updateProfile(profileName, { roomAttestation: attestation });
+	emitStdoutJson({
+		profile: profileName,
+		agentNpub: agentIdentity.npub,
+		ownerNpub: toNpub(ownerFile.publicKey),
+		owner: attestation.owner,
+		conditions: attestation.conditions,
+		attestation: attestation.sig,
+	});
+	say("");
+	kv("agent", `${profileName} (${agentIdentity.npub})`);
+	kv("owner", `${ownerProfile} (${toNpub(ownerFile.publicKey)})`);
+	kv("conditions", conditions || "(none — any event kind)");
+	say("");
+	say("Stored in the profile's config; every room connection now presents it on its NIP-42 AUTH.");
+	say("The relay admits this agent through the owner's membership — no per-agent relay admission.");
+	say("Bound lifetime: re-mint with --conditions 'kind=9&created_at<…'; revoke by not re-minting.");
 }
 
 function unknownRoom(channelId: string): AgxCliError {

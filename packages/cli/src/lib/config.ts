@@ -124,6 +124,21 @@ export const profileSchema = z.object({
 	 * on-disk copy sits beside the profile in plain text. Null = rooms run in
 	 * plaintext. */
 	roomKey: z.string().nullable().default(null),
+	/** NIP-OA owner attestation (NIP-OA.md in the Buzz checkout): the OWNER
+	 * authorizes THIS profile's key to publish under its own authorship.
+	 * Carried on the NIP-42 AUTH event, so the relay's membership gate admits
+	 * the agent through its owner's membership — no per-agent admission at
+	 * the relay; room staffing governs the rest. Minted by
+	 * `agx room attest --owner <profile>`; the owner's SECRET never lands
+	 * here (only its pubkey and the signature, which are public). */
+	roomAttestation: z
+		.object({
+			owner: z.string().length(64),
+			conditions: z.string(),
+			sig: z.string().length(128),
+		})
+		.nullable()
+		.default(null),
 	/** Local room bindings: capability → Buzz room. Local-first policy — a
 	 * binding never crosses the wire; serve consults it per task when `--room`
 	 * is not given. All bindings use the profile's `roomRelay`. */
@@ -574,6 +589,7 @@ const SETTABLE = [
 	"roomRelayCa",
 	"roomEvents",
 	"roomKey",
+	"roomAttestation",
 	"rooms",
 	"org",
 	"nip05",
@@ -647,6 +663,31 @@ export function coerceSettableValue(
 			);
 		}
 		return { roomKey: value.trim() };
+	}
+	if (key === "roomAttestation") {
+		// A structured key: the value is JSON (or `null` to clear). Prefer
+		// minting with `agx room attest --owner <profile>`, which validates the
+		// signature at mint time.
+		let raw: unknown;
+		try {
+			raw = JSON.parse(value);
+		} catch (error) {
+			throw usageError(
+				`--value is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+				'Expected {"owner":"<64 hex>","conditions":"kind=9","sig":"<128 hex>"} — or null to clear',
+			);
+		}
+		if (raw === null) {
+			return { roomAttestation: null };
+		}
+		const parsed = profileSchema.shape.roomAttestation.safeParse(raw);
+		if (!parsed.success) {
+			throw usageError(
+				`--value is not a valid owner attestation: ${parsed.error.issues[0]?.message ?? "schema mismatch"}`,
+				'Expected {"owner":"<64 hex>","conditions":"kind=9","sig":"<128 hex>"} — or null to clear',
+			);
+		}
+		return { roomAttestation: parsed.data };
 	}
 	return { [key]: value } as Partial<Profile>;
 }

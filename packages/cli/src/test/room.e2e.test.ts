@@ -313,4 +313,44 @@ describe.skipIf(!existsSync(AGX))("room lifecycle e2e", () => {
 		// …and under the TYPED key specifically.
 		expect(aesRoomCipher(decodeRoomKey(key)).decrypt(body, roomId)).toBe("typed key only");
 	}, 30_000);
+
+	it("room attest: the owner's attestation rides the NIP-42 AUTH event", async () => {
+		const owner = "e2e-oa-owner";
+		const agent = "e2e-oa-agent";
+		await newAgentProfile(owner);
+		await newAgentProfile(agent);
+
+		const minted = await agx("--profile", agent, "--json", "room", "attest", "--owner", owner);
+		expect(minted.code, minted.stderr).toBe(0);
+		const att = JSON.parse(minted.stdout) as { owner: string; conditions: string; attestation: string };
+		expect(att.conditions).toBe("kind=9");
+		expect(att.attestation).toMatch(/^[0-9a-f]{128}$/);
+		expect(att.owner).toMatch(/^[0-9a-f]{64}$/);
+		// self-attestation is refused
+		const selfMint = await agx("--profile", owner, "room", "attest", "--owner", owner);
+		expect(selfMint.code).not.toBe(0);
+		expect(selfMint.stderr).toMatch(/same key/);
+
+		// The agent connects, creates a room and posts — the relay holds the
+		// AUTH event with the owner's `auth` tag, while the posts stay authored
+		// by the AGENT key (NIP-OA is provenance, not an identity override).
+		const created = await agx("--profile", agent, "--json", "room", "create", "t-oa", "--topic", "oa");
+		expect(created.code, created.stderr).toBe(0);
+		const { roomId } = JSON.parse(created.stdout) as { roomId: string };
+		const posted = await agx("--profile", agent, "room", "post", roomId, "owned agent reporting in");
+		expect(posted.code, posted.stderr).toBe(0);
+
+		const authEvent = relay.authEvents().at(-1)!;
+		const authTag = authEvent.tags.find((t) => t[0] === "auth");
+		expect(authTag).toBeDefined();
+		expect(authTag![1]).toBe(att.owner);
+		expect(authTag![2]).toBe("kind=9");
+		expect(authTag![3]).toBe(att.attestation);
+
+		const post = relay
+			.storedEvents()
+			.filter((e) => e.kind === 9 && e.tags.some((t) => t[0] === "h" && t[1] === roomId))
+			.at(-1)!;
+		expect(post.pubkey).not.toBe(att.owner);
+	}, 30_000);
 });

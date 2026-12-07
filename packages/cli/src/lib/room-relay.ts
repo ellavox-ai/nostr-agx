@@ -1,4 +1,4 @@
-import { BuzzClient, aesRoomCipher, decodeRoomKey, type BuzzClientOptions, type RoomCipher, type TlsCa } from "@nostr-agx/buzz";
+import { BuzzClient, aesRoomCipher, decodeRoomKey, verifyOwnerAttestation, type BuzzClientOptions, type OwnerAttestation, type RoomCipher, type TlsCa } from "@nostr-agx/buzz";
 import { createProxyWebSocket, resolveRelayProxy } from "@nostr-agx/nostr";
 import type { AgxSigner } from "@nostr-agx/nostr";
 import { existsSync, readFileSync } from "node:fs";
@@ -99,6 +99,31 @@ export function resolveRoomKey(flag: string | undefined, profile: Profile): Room
 	}
 }
 
+/**
+ * This profile's NIP-OA owner attestation, when minted (`agx room attest
+ * --owner <profile>`): the owner authorizes THIS key to publish under its own
+ * authorship, and a relay's membership gate admits the agent through its
+ * owner's membership — no per-agent admission at the relay. Malformed values
+ * fail here, at load time — never mid-conversation.
+ */
+export function resolveRoomAttestation(profile: Profile): OwnerAttestation | undefined {
+	const att = profile.roomAttestation;
+	if (!att) {
+		return undefined;
+	}
+	const resolved: OwnerAttestation = { owner: att.owner, conditions: att.conditions, sig: att.sig };
+	// Signature verification needs the AGENT's pubkey, which lives in the
+	// identity — the shape check here catches a corrupted config; the relay
+	// re-validates the signature against the authenticated key anyway.
+	if (!/^[0-9a-f]{64}$/.test(resolved.owner) || !/^[0-9a-f]{128}$/.test(resolved.sig)) {
+		throw configError(
+			"The profile's roomAttestation is malformed.",
+			"Re-mint it: agx room attest --owner <ownerProfile>   (or clear it: agx config set roomAttestation null)",
+		);
+	}
+	return resolved;
+}
+
 /** The room socket for this profile. When the profile runs on the tailnet
  * (`tailscale.enabled`, possibly per-run flags), the room relay is dialed
  * through the bundled tsnet SOCKS5 proxy — the same discipline the payload
@@ -137,6 +162,19 @@ export async function connectRoomRelay(
 ): Promise<{ client: BuzzClient; relayUrl: string }> {
 	const profile = effectiveProfile(profileName);
 	const relayUrl = resolveRoomRelayUrl(options?.relay, profile);
+	// An attestation that does not belong to THIS profile's key is a config
+	// error: the relay would refuse it (owner ≠ signer → gate fails), and the
+	// operator deserves the reason at load time, not on the first publish.
+	let ownerAttestation = resolveRoomAttestation(profile);
+	if (ownerAttestation) {
+		const agentPubkey = await signer.getPublicKey();
+		if (!verifyOwnerAttestation(agentPubkey, ownerAttestation)) {
+			throw configError(
+				"The profile's roomAttestation does not verify for this profile's key (was it minted for another profile, or has the key changed?).",
+				"Re-mint it: agx room attest --owner <ownerProfile>",
+			);
+		}
+	}
 	const client = new BuzzClient({
 		url: relayUrl,
 		signer,
@@ -144,6 +182,7 @@ export async function connectRoomRelay(
 		ca: loadRoomCa(options?.ca, profile),
 		roomCipher: resolveRoomKey(options?.key, profile),
 		wsImpl: options?.wsImpl,
+		ownerAttestation,
 	});
 	await client.connect();
 	return { client, relayUrl };

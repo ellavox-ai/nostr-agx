@@ -23,6 +23,15 @@ export {
 	type RoomCipher,
 } from "./cipher.js";
 export {
+	assertAttestationConditions,
+	attestationAuthTag,
+	attestationPreimage,
+	mintOwnerAttestation,
+	verifyOwnerAttestation,
+	AGENT_AUTH_DOMAIN,
+	type OwnerAttestation,
+} from "./owner-attestation.js";
+export {
 	ROOM_CHAT_KIND,
 	ROOM_CREATE_KIND,
 	ROOM_DISCOVERY_KIND,

@@ -33,7 +33,7 @@ import {
 	type ActivitySink,
 	type HandlerActivityContext,
 } from "../lib/activity.js";
-import { loadRoomCa, resolveRoomEvents, resolveRoomKey, resolveRoomRelayUrl } from "../lib/room-relay.js";
+import { loadRoomCa, resolveRoomAttestation, resolveRoomEvents, resolveRoomKey, resolveRoomRelayUrl } from "../lib/room-relay.js";
 import {
 	capabilitiesToServe,
 	noTasksConflicts,
@@ -332,11 +332,13 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	const boundReporters: { capability?: string; room: string; reporter: RoomStatusReporter }[] = [];
 	if (options.room) {
 		const roomRelayUrl = resolveRoomRelayUrl(options.roomRelay, profile);
+		const ownerAttestation = resolveRoomAttestation(profile);
 		roomClient = new BuzzClient({
 			url: roomRelayUrl,
 			signer: identity.signer,
 			ca: loadRoomCa(options.roomCa, profile),
 			roomCipher: resolveRoomKey(options.roomKey, profile),
+			ownerAttestation,
 			// On the tailnet the room relay is dialed through the SAME proxied
 			// WebSocket the payload transport uses — one tsnet node, one route.
 			wsImpl: transport.webSocket,
@@ -379,6 +381,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 					signer: identity.signer,
 					ca: loadRoomCa(options.roomCa, profile),
 					roomCipher: resolveRoomKey(options.roomKey, profile),
+					ownerAttestation: resolveRoomAttestation(profile),
 					wsImpl: transport.webSocket,
 				});
 				roomClients.push(bindingClient);
