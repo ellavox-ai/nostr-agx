@@ -37,7 +37,6 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
-
 const REPO = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const require2 = createRequire(import.meta.url);
 
@@ -93,6 +92,13 @@ if (ATTEST_OWNER && !process.env.DEMO_BUZZ_URL) {
 		"Autodetection only probes localhost, and a write-gated relay must be named anyway.",
 	);
 }
+// A typo seen in the wild: DEMO_BUSS_URL (double S) instead of DEMO_BUZZ_URL.
+if (!process.env.DEMO_BUZZ_URL && process.env.DEMO_BUSS_URL) {
+	die(
+		"DEMO_BUSS_URL is not a known variable — did you mean DEMO_BUZZ_URL (double Z)?",
+		`Re-run with DEMO_BUZZ_URL=${process.env.DEMO_BUSS_URL}`,
+	);
+}
 
 export interface DemoSetup {
 	/** Tailscale (bundled tsnet) mode is on. */
@@ -136,7 +142,6 @@ export function demoSetup(): DemoSetup {
 	const Ws = require2(require2.resolve("ws", { paths: [join(REPO, "packages/nostr")] }));
 	const { createProxyWebSocket } = require2(join(REPO, "packages/nostr/dist/index.js"));
 	const { startTailscaleRelayProxy } = require2(join(REPO, "integrations/tailscale/dist/index.js"));
-	const { fetchByFilterWithStatus } = require2(join(REPO, "packages/nostr/dist/index.js"));
 
 	let scriptNode: { url: string; stop(): Promise<void> } | null = null;
 
@@ -191,39 +196,82 @@ export function demoSetup(): DemoSetup {
 			return { wsImpl, url: scriptNode.url, stop: () => scriptNode!.stop() };
 		},
 
-		async probePayloadRelay(wsImpl: unknown | undefined, deadlineMs: number) {
+		/** Round-trip the payload relay: a kind-1059 REQ must be answered (AGX
+		 * traffic is gift-wrapped only; other kinds are irrelevant). Loud on
+		 * failure, with the relay's refusal verbatim — a raw socket round-trip,
+		 * NOT fetchByFilterWithStatus, whose failures summary would swallow the
+		 * CLOSED reason the diagnosis needs. */
+		probePayloadRelay(wsImpl: unknown | undefined, deadlineMs: number) {
 			if (PAYLOAD_RELAY_URL === AGX_RELAY_URL) {
-				return; // the demo starts the local relay itself and probes by port
+				return Promise.resolve(); // the demo starts the local relay itself and probes by port
 			}
-			const deadline = Date.now() + deadlineMs;
-			let lastError = "";
-			let attempt = 0;
-			while (Date.now() < deadline) {
-				attempt += 1;
-				try {
-					const result = await fetchByFilterWithStatus({
-						relays: [PAYLOAD_RELAY_URL],
-						filter: { kinds: [1059], limit: 1 },
-						ws: wsImpl,
+			const roundTrip = (timeoutMs = 10_000): Promise<string> => {
+				const Base = (wsImpl ?? Ws) as unknown as
+					| (new (url: string) => {
+							on(event: string, handler: (arg: never) => void): void;
+							send(data: string): void;
+							close(): void;
+					  })
+					| undefined;
+				if (!Base) {
+					return Promise.resolve("no WebSocket implementation available");
+				}
+				return new Promise((resolveRound) => {
+					let settled = false;
+					let notice = "";
+					const finish = (reason: string) => {
+						if (settled) return;
+						settled = true;
+						clearTimeout(timer);
+						try { socket.close(); } catch { /* already gone */ }
+						resolveRound(reason);
+					};
+					const timer = setTimeout(
+						() => finish(notice ? `no answer; last NOTICE: ${notice}` : "no EOSE/EVENT/CLOSED within the timeout"),
+						timeoutMs,
+					);
+					const socket = new Base(PAYLOAD_RELAY_URL);
+					socket.on("open", () => socket.send(JSON.stringify(["REQ", "agx-payload-probe", { kinds: [1059], limit: 1 }])));
+					socket.on("message", (data: unknown) => {
+						try {
+							const frame = JSON.parse(String(data)) as [string, unknown, unknown?];
+							if (frame[0] === "EOSE" || frame[0] === "EVENT") finish("");
+							else if (frame[0] === "CLOSED") finish(typeof frame[2] === "string" ? frame[2] : "closed without a reason");
+							else if (frame[0] === "NOTICE") notice = typeof frame[1] === "string" ? frame[1] : notice;
+						} catch {
+							// non-JSON frame — let the timeout report it
+						}
 					});
-					if (result.answered === 0) {
-						throw new Error(`REQ not answered (attempt ${attempt})`);
+					socket.on("error", (error: unknown) => finish(`socket error: ${error instanceof Error ? error.message : String(error)}`));
+					socket.on("close", () => finish(notice ? `closed before answering; last NOTICE: ${notice}` : "closed before answering"));
+				});
+			};
+			const run = async () => {
+				const deadline = Date.now() + deadlineMs;
+				let lastError = "";
+				let attempt = 0;
+				while (Date.now() < deadline) {
+					attempt += 1;
+					const reason = await roundTrip();
+					if (reason === "") {
+						return;
 					}
-					return;
-				} catch (error) {
-					lastError = error instanceof Error ? error.message : String(error);
-					if (attempt === 1 || attempt % 10 === 0) {
+					lastError = reason;
+					if (attempt === 1 || attempt % 5 === 0) {
 						console.error(
 							`[payload-relay] ${PAYLOAD_RELAY_URL} → ${lastError} (still trying, ${Math.max(0, Math.round((deadline - Date.now()) / 1000))}s left)`,
 						);
 					}
 					await new Promise((r) => setTimeout(r, 500));
 				}
-			}
-			throw new Error(
-				`the payload relay at ${PAYLOAD_RELAY_URL} never answered a kind-1059 REQ (${lastError}).` +
-					"\nAGX 1:1 traffic travels ONLY as NIP-59 gift wraps (kind 1059) — point DEMO_RELAY_URL at a relay that allows it.",
-			);
+				throw new Error(
+					`the payload relay at ${PAYLOAD_RELAY_URL} refused the AGX transport's own filter (kind 1059): ${lastError}.` +
+						"\nAGX 1:1 traffic travels ONLY as NIP-59 gift wraps (kind 1059) — a relay whose filter validation does not" +
+						" allow kind 1059 cannot carry payloads. Point DEMO_RELAY_URL at a relay that allows it (strfry, or `agx relay`" +
+						" behind `tailscale serve` on the tailnet).",
+				);
+			};
+			return run();
 		},
 
 		ownLocalRelay(): void {
