@@ -31,6 +31,18 @@
  *   DEMO_MODE=existing DEMO_HUMAN_NPUB=npub1… node scripts/ollama-demo.ts
  *   DEMO_ROOM_KEY=1 node scripts/ollama-demo.ts    # seal the room (BYO AES-256 key)
  *
+ * The full stack (shared across all demos — see scripts/lib/demo-setup.ts):
+ * DEMO_ATTEST_OWNER=<relay-member profile> (NIP-OA, bounded grants),
+ * DEMO_BUZZ_URL / DEMO_RELAY_URL / DEMO_TAILSCALE=1 + DEMO_TS_AUTHKEY (both
+ * transports through the bundled tsnet proxy; spawned on-demand sub-agents
+ * inherit the opt-in). Each flag is independent; combinations fine.
+ *
+ * One limitation on write-gated relays: the lead's ON-DEMAND sub-agents
+ * cannot inherit its owner attestation (NIP-OA binds it to the lead's key),
+ * so their room mirroring is refused and they run unattached — the task
+ * itself is unaffected (statuses come from the lead). Use DEMO_MODE=existing
+ * with pre-attested workers, or have the operator admit spawned keys.
+ *
  * Everything prints live to stdout. The scratch AGX_HOME is deleted at the end
  * unless DEMO_KEEP=1.
  */
@@ -42,6 +54,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { demoSetup, wsImplFor } from "./lib/demo-setup.ts";
 
 const REPO = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const AGX = join(REPO, "packages/cli/dist/agx.js");
@@ -154,6 +167,14 @@ function note(text: string): void {
 
 const home = mkdtempSync(join(tmpdir(), "agx-ollama-flow-"));
 const children: ChildProcess[] = [];
+/** Cross-cutting setup (Tailscale / payload relay / NIP-OA attestation):
+ * shared with the other demos via scripts/lib/demo-setup.ts. */
+const setup = demoSetup();
+/** The preflight probe runs as its own (attested) profile on write-gated
+ * relays: its round-trip creates a room (kind 9007) and posts (kind 9). */
+const PROBE_PROFILE = "ollama-demo-probe";
+let scriptWs: unknown;
+let scriptNodeStop: () => Promise<void> = async () => {};
 /** The serve children, by name — their logs are the ONLY place a handler's
  * real error appears (the peer sees a generic "handler failed" by design). */
 const serveLogs: { name: string; output: () => string }[] = [];
@@ -288,6 +309,7 @@ async function cleanup(): Promise<void> {
 	} catch {
 		// already gone
 	}
+	await scriptNodeStop();
 	for (const child of children) {
 		if (child.exitCode === null) {
 			child.kill("SIGTERM");
@@ -367,9 +389,11 @@ async function probeRelay(url: string, cert: string | undefined, deadlineMs: num
 	while (Date.now() < deadline) {
 		const client = new BuzzClient({
 			url,
-			signer: demoSigner(),
+			signer: setup.attestOwner ? signerFor(PROBE_PROFILE) : demoSigner(),
 			reconnect: false,
 			ca: cert ? readFileSync(cert) : undefined,
+			wsImpl: wsImplFor(setup, scriptWs),
+			...(setup.attestOwner ? { ownerAttestation: attestationFor(PROBE_PROFILE) } : {}),
 		});
 		try {
 			await client.connect();
@@ -434,13 +458,22 @@ function demoSigner(): unknown {
 	return localSigner(secretKey);
 }
 
+/** The minted NIP-OA attestation stored in a demo profile's config. */
+function attestationFor(profile: string): unknown {
+	const att = setup.attestationFor(home, profile);
+	if (!att) {
+		throw new Error(`no owner attestation stored for ${profile} — did "room attest" run?`);
+	}
+	return att;
+}
+
 async function readRoom(profile: string, roomId: string): Promise<
 	{ content: string; status: string | null }[]
 > {
 	const deadline = Date.now() + 120_000;
 	let lastError = "";
 	while (Date.now() < deadline) {
-		const client = new BuzzClient({ url: BUZZ_URL, signer: signerFor(profile), reconnect: false, ca: roomCa(), roomCipher: ROOM_CIPHER });
+		const client = new BuzzClient({ url: BUZZ_URL, signer: signerFor(profile), reconnect: false, ca: roomCa(), roomCipher: ROOM_CIPHER, wsImpl: wsImplFor(setup, scriptWs), ...(setup.attestOwner ? { ownerAttestation: attestationFor(profile) } : {}) });
 		try {
 			await client.connect();
 			const history = await readRoomHistory(client, roomId);
@@ -488,6 +521,23 @@ async function main(): Promise<void> {
 		note("Rooms are plaintext on the wire here. Run with DEMO_ROOM_KEY=1 to seal every room body client-side (AES-256-GCM): the relay operator and the human viewer in Buzz then see ciphertext — the agents still converse as usual, because they hold the key.");
 	}
 
+	if (setup.attestOwner) {
+		setup.ensureOwnerProfile(home);
+	}
+	if (setup.tailscale) {
+		const node = await setup.startScriptNode("agx-ollama");
+		scriptWs = node.wsImpl;
+		scriptNodeStop = node.stop;
+	}
+	if (setup.attestOwner) {
+		// The probe identity must exist and be attested BEFORE the probe: on a
+		// write-gated relay a fresh throwaway key cannot even answer the probe.
+		agxSync(PROBE_PROFILE, ["identity", "new"]);
+		if (setup.tailscale) {
+			agxSync(PROBE_PROFILE, ["tailscale", "enable", "--no-up", "--hostname", `agx-${PROBE_PROFILE}`]);
+		}
+		agxSync(PROBE_PROFILE, ["room", "attest", "--owner", setup.attestOwner, "--conditions", setup.attestConditions("any")]);
+	}
 	heading("Preflight — relay, TLS, payload transport, Ollama");
 	if (!(await portOpen(3443))) {
 		if (!TLS_CERT || !TLS_KEY) {
@@ -505,23 +555,22 @@ async function main(): Promise<void> {
 	}
 	await detectRelay();
 	note(`Buzz relay answered a NIP-42 write round-trip at ${BUZZ_URL}${TLS_CERT ? ` (trusting ${TLS_CERT})` : ""}.`);
-
-	// The payload relay must be OURS, and stay ours: the demos used to REUSE a
-	// relay already listening on 7447, but that relay is a child of whichever
-	// earlier run started it — when that run exits it takes the relay down, and
-	// this run's every later publish fails mid-flight (subtask publishes, the
-	// failure reply — a runaway of "publish failed" and a 300 s timeout).
-	// Kill stragglers, then start one this script owns and reaps.
-	const { execSync } = require("node:child_process") as typeof import("node:child_process");
-	try {
-		execSync("pkill -f 'dist/agx.js relay'", { stdio: "ignore" });
+	if (setup.tailscale) {
+		await setup.probePayloadRelay(scriptWs, 120_000);
+		note(`Payload relay reachable at ${setup.payloadRelayUrl} (a kind-1059 REQ round-trip succeeded, through the same proxy).`);
+	} else {
+		// The payload relay must be OURS, and stay ours: the demos used to REUSE a
+		// relay already listening on 7447, but that relay is a child of whichever
+		// earlier run started it — when that run exits it takes the relay down, and
+		// this run's every later publish fails mid-flight (subtask publishes, the
+		// failure reply — a runaway of "publish failed" and a 300 s timeout).
+		// Kill stragglers, then start one this script owns and reaps.
+		setup.ownLocalRelay();
 		await sleep(500);
-	} catch {
-		// none running
+		startBackground("agx-relay", ["relay"]);
+		await until(() => portOpen(7447), 15_000, "the AGX payload relay");
+		note(`Started the AGX payload relay on ${setup.payloadRelayUrl} (stale relays pkilled — this run owns it).`);
 	}
-	startBackground("agx-relay", ["relay"]);
-	await until(() => portOpen(7447), 15_000, "the AGX payload relay");
-	note(`Started the AGX payload relay on ${AGX_RELAY_URL} (stale relays pkilled — this run owns it).`);
 	await waitForOllama();
 	note(`Ollama answered at ${OLLAMA_HOST} with model ${OLLAMA_MODEL}.`);
 
@@ -537,10 +586,26 @@ async function main(): Promise<void> {
 		: ["ollama-requester", "ollama-lead"];
 	for (const profile of profiles) {
 		agxSync(profile, ["identity", "new"]);
-		agxSync(profile, ["config", "set", "relays", AGX_RELAY_URL]);
+		agxSync(profile, ["config", "set", "relays", setup.payloadRelayUrl]);
 		agxSync(profile, ["config", "set", "roomRelay", BUZZ_URL]);
 		agxSync(profile, ["config", "set", "org", displayNames[profile] ?? profile]);
 		if (TLS_CERT) agxSync(profile, ["config", "set", "roomRelayCa", TLS_CERT]);
+		if (setup.tailscale) {
+			// Opt in per profile; each agx child starts its own tsnet node
+			// lazily. Spawned on-demand sub-agents inherit the opt-in.
+			agxSync(profile, ["tailscale", "enable", "--no-up", "--hostname", `agx-${profile}`]);
+		}
+		if (setup.attestOwner) {
+			// The requester creates/staffs/posts — a time-bounded any-kind
+			// grant; the workers post kind 9 only.
+			const kinds = profile === "ollama-requester" ? "any" : "kind=9";
+			agxSync(profile, ["room", "attest", "--owner", setup.attestOwner, "--conditions", setup.attestConditions(kinds)]);
+		}
+	}
+	if (setup.tailscale) {
+		heading("The tailnet is verified");
+		// One enrollment check — the other profiles use the identical path.
+		agxSync("ollama-lead", ["tailscale", "up"]);
 	}
 	const npubOf = (profile: string): string => {
 		const run = agxSync(profile, ["identity", "show"]);
@@ -617,6 +682,8 @@ async function main(): Promise<void> {
 		signer: signerFor("ollama-requester"),
 		reconnect: true,
 		ca: roomCa(),
+		wsImpl: wsImplFor(setup, scriptWs),
+		...(setup.attestOwner ? { ownerAttestation: attestationFor("ollama-requester") } : {}),
 		// Ground truth for THIS script: the requester holds the room key, so
 		// sealed bodies print plain. The relay stored ciphertext.
 		roomCipher: ROOM_CIPHER,
@@ -648,6 +715,7 @@ async function main(): Promise<void> {
 					// into the Buzz thread live, next to the lead's.
 					"--room", roomId,
 					"--handler", RUNNER,
+					...(setup.tailscale ? ["--tailscale"] : []),
 				]),
 			);
 		}
@@ -667,6 +735,7 @@ async function main(): Promise<void> {
 			"--profile", "ollama-lead",
 			"serve",
 			"--room", roomId,
+			...(setup.tailscale ? ["--tailscale"] : []),
 			...(MODE === "ondemand" ? ["--spawn-new", "--spawn-handler", RUNNER] : []),
 			"--handler", RUNNER,
 		]),
