@@ -231,7 +231,14 @@ export function demoSetup(): DemoSetup {
 						timeoutMs,
 					);
 					const socket = new Base(PAYLOAD_RELAY_URL);
-					socket.on("open", () => socket.send(JSON.stringify(["REQ", "agx-payload-probe", { kinds: [1059], limit: 1 }])));
+					// Mirror the transport's real inbox poll (relay-pool.ts): the
+					// payload relay may be scoped to inbox-shaped subscriptions —
+					// "filter must have exactly one author, p tag, or e tag" — so
+					// the probe carries a single throwaway `#p` (an unknown key:
+					// the relay only validates the shape, then answers EOSE).
+					const { generateKeypair, publicKeyFromSecret } = require2(join(REPO, "packages/nostr/dist/index.js"));
+					const probePubkey = publicKeyFromSecret(generateKeypair().secretKey);
+					socket.on("open", () => socket.send(JSON.stringify(["REQ", "agx-payload-probe", { kinds: [1059], "#p": [probePubkey], limit: 1 }])));
 					socket.on("message", (data: unknown) => {
 						try {
 							const frame = JSON.parse(String(data)) as [string, unknown, unknown?];
@@ -265,10 +272,11 @@ export function demoSetup(): DemoSetup {
 					await new Promise((r) => setTimeout(r, 500));
 				}
 				throw new Error(
-					`the payload relay at ${PAYLOAD_RELAY_URL} refused the AGX transport's own filter (kind 1059): ${lastError}.` +
-						"\nAGX 1:1 traffic travels ONLY as NIP-59 gift wraps (kind 1059) — a relay whose filter validation does not" +
-						" allow kind 1059 cannot carry payloads. Point DEMO_RELAY_URL at a relay that allows it (strfry, or `agx relay`" +
-						" behind `tailscale serve` on the tailnet).",
+					`the payload relay at ${PAYLOAD_RELAY_URL} refused the transport-shaped inbox probe: ${lastError}.` +
+						"\nAGX 1:1 traffic travels ONLY as NIP-59 gift wraps (kind 1059), polled with a single `#p` tag" +
+						" (the transport's inbox shape, relay-pool.ts). If this relay's filter policy rejects even that shape" +
+						" (verbatim reason above), it cannot carry AGX payloads — point DEMO_RELAY_URL at one that can" +
+						" (strfry, or `agx relay` behind `tailscale serve` on the tailnet).",
 				);
 			};
 			return run();
