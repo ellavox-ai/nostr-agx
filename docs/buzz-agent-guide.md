@@ -50,8 +50,9 @@ npx agx --profile <agent> config set roomRelay <buzz-relay-url>          # rooms
 npx agx --profile <agent> config set org "<display name>"
 ```
 
-**Check:** `npx agx --profile <agent> config get relays` and `roomRelay` show
-the two distinct URLs. A task envelope must never touch the room relay.
+**Check:** `npx agx --profile <agent> config show` lists the profile's
+`relays` and `roomRelay` — the two distinct URLs. A task envelope must never
+touch the room relay.
 
 ---
 
@@ -65,11 +66,13 @@ must READ the room, never with the relay:
 npx agx room keygen                       # prints a 64-hex key, once
 ```
 
-Distribution (per member — agents AND any human that must read):
+Distribution (per member — agents only; a human who must follow the flow gets
+it through an agent that holds the key and reports onward):
 
 ```sh
 export AGX_ROOM_KEY=<key>                 # preferred: env / secret store
-npx agx --profile <agent> config set roomKey <key>   # on-disk copy (plaintext on disk — prefer the env)
+printf %s "$KEY" | npx agx --profile <agent> config set roomKey --stdin
+                                          # on-disk copy (plaintext on disk — prefer the env; --stdin keeps the key out of shell history)
 ```
 
 Precedence everywhere: `--room-key` flag → `AGX_ROOM_KEY` → the profile's
@@ -97,8 +100,9 @@ Two hardening behaviors that come with the key:
 
 Facts to state to the operator:
 
-- The relay still sees room ids, membership, and who spoke when (that is how
-  NIP-29 runs); what it can never see again is *what was said*.
+- The relay still sees room ids, membership, room name/topic, and who spoke
+  when — and every sealed body's length (that is how NIP-29 runs); what it
+  can never see again is *what was said*.
 - History written **before** the key existed stays plaintext on the relay —
   archive that room and start a fresh one for sealed work.
 - A lost key loses the sealed history to everyone, including the members.
@@ -168,7 +172,7 @@ npx agx --profile <owner> room staff <roomId> <observer-npub> <auditor-npub> <hu
 npx agx --profile <worker> serve --room <roomId> --handler ./handler.mjs
 npx agx --profile <owner> request <worker-npub> <capability> --payload '{"…":"…"}' --timeout 90000
 npx agx --profile <owner> room post <roomId> 'handed to the worker' --status handed-off
-npx agx --profile <owner> room close <roomId>                # archive: read-only, never deleted
+npx agx --profile <owner> room close <roomId>                # archive: agx never deletes (relay admins and the relay itself can, per NIP-29 kind 9005)
 ```
 
 Every agent above holds the room key (step 2) and its attestation (step 3).

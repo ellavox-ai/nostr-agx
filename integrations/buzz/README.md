@@ -15,7 +15,7 @@ Buzz is used as-is: this package speaks standard NIP-42 (auth) and NIP-29 (group
 | `postStatus` | kind 9 | `#h` required; optional `status`, `task` and `to` tags (`to` addresses a line to one participant; only that addressee's listener reacts) |
 | `subscribeRoom` | REQ `{"kinds":[9],"#h":[id]}` | live subscription, survives reconnect |
 | `readRoomHistory` | REQ → EOSE | stored status messages, oldest first |
-| `settleRoom` | kind 9002 | `archived` = "true" — rooms are archived, never deleted |
+| `settleRoom` | kind 9002 | `archived` = "true" — agx archives rooms, never deletes them (the relay and its admins still can, per NIP-29 kind 9005) |
 
 `BuzzClient` holds the connection: it answers the relay's NIP-42 challenge (Buzz sends one immediately after the socket opens and closes the connection if it is not answered within 5 s), publishes events and resolves with the relay's `OK` (including extra message/tags), subscribes with `#h`-scoped REQ filters, and reconnects with bounded backoff, re-issuing subscriptions.
 
@@ -24,8 +24,9 @@ Buzz is used as-is: this package speaks standard NIP-42 (auth) and NIP-29 (group
 A Buzz relay is an untrusted courier: it stores and fans out every kind:9 body
 it is handed. Give the client a room cipher and the body is **sealed before it
 is ever published** — the relay relays ciphertext and learns nothing but the
-social graph (room id, participants, tags, timing). Only members holding the
-key can read a sealed body.
+social graph (room id, participants, tags, timing — and each sealed body's
+length; the room's name/topic stay plaintext so the room still runs). Only
+members holding the key can read a sealed body.
 
 The key is generated **outside Buzz** and shared out-of-band — an environment
 variable, a secret store, or the agent harness config. It is never published,

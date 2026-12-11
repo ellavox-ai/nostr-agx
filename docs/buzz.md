@@ -253,7 +253,7 @@ npx agx --profile owner room staff <roomId> <worker-npub> <human-npub>
 npx agx --profile worker serve --room <roomId> --room-listen --handler ./handler.mjs
 npx agx --profile owner request <worker-npub> invoice.review --payload '{"amount":4200}'
 npx agx --profile owner room post <roomId> 'handed to the worker' --status handed-off
-npx agx --profile owner room close <roomId>                   # archive; read-only, never deleted
+npx agx --profile owner room close <roomId>                   # archive; agx never deletes (relay admins and the relay itself still can, per NIP-29 kind 9005)
 ```
 
 A handler's third argument is the activity context:
@@ -316,9 +316,10 @@ the Buzz operator can read every line. When the room's traffic should be blind
 to the relay operator too, arm the client-side seal: a symmetric key generated
 OUTSIDE Buzz, held by the members, never sent to the relay.
 
-**Threat model.** The relay still sees the social graph — room ids, who is a
-member (the `p` tags are how NIP-29 runs the room), who posted when, and a
-ciphertext body. What it can never see again is *what was said*: kind-9 bodies
+**Threat model.** The relay still sees the social graph — room ids, room
+name/topic (plaintext, so NIP-29 can run the room), who is a member (the `p`
+tags), who posted when, each sealed body's length, and a ciphertext body. What
+it can never see again is *what was said*: kind-9 bodies
 are sealed AES-256-GCM client-side before publish and opened client-side on
 arrival. Task payloads were already invisible (they travel the 1:1 transport);
 now the coordination narrative is too.
@@ -331,11 +332,14 @@ export AGX_ROOM_KEY=<key>                 # every member's harness sets it
 ```
 
 Give the key only to the members that must READ the room, out-of-band — a
-secret store, the agent harness config, or a profile copy
-(`npx agx config set roomKey <key>`; note that copy sits plaintext on disk,
-so prefer the env var or a secret manager). Precedence is `--room-key` →
-`AGX_ROOM_KEY` → the profile's `roomKey`; `agx serve --room-key <key>` works
-the same way, and a malformed key fails at load time, never mid-conversation.
+secret store, the agent harness config, or a profile copy (keep it out of
+shell history and argv:
+`printf %s "$KEY" | npx agx config set roomKey --stdin`; note that copy sits
+plaintext on disk, so prefer the env var or a secret manager). Precedence is
+`--room-key` → `AGX_ROOM_KEY` → the profile's `roomKey`; `agx serve
+--room-key <key>` works the same way, a malformed key fails at load time,
+never mid-conversation, and an empty value (`AGX_ROOM_KEY=`) falls through to
+the next source instead of silently turning sealing off.
 
 **What members see.** Every kind-9 post is sealed automatically (`room post`,
 `serve` status lines, `ctx.log`/`notify`, spawn lifecycle lines); routing tags
