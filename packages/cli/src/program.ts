@@ -573,6 +573,10 @@ export function buildProgram(): Command {
 			"with --room: also listen for human-typed messages and answer through the handler's `room.message` hook",
 		)
 		.option(
+			"--room-sealed-only",
+			"with --room-key: act on sealed room messages only — plaintext lines from unkeyed members are shown but never run as prompts",
+		)
+		.option(
 			"--spawn-new",
 			"create sub-agents on demand: a ctx.spawn with no peer and no advertised capability mints a throwaway profile, serves on it, and tears it down with the task",
 		)

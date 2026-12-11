@@ -63,6 +63,11 @@ export interface RoomMessage {
 	/** Addressed recipient (hex pubkey), when tagged — an agent-to-agent line. */
 	to: string | null;
 	createdAt: number;
+	/** The body was sealed (v1 or v2) — whether or not THIS client could open
+	 * it. Plaintext bodies carry `false`; this lets a keyed receiver tell a
+	 * sealed line from a plaintext one (`undecryptable` covers only the
+	 * "sealed but will not open" case). */
+	sealed?: boolean;
 	/** The body was sealed and this client could not open it — no key is
 	 * configured, a key that does not match, or (v2) an envelope that does not
 	 * match the ciphertext's binding. `content` is the ciphertext as received;
@@ -298,14 +303,15 @@ export function toRoomMessage(event: Event, cipher?: RoomCipher): RoomMessage {
 
 /** Open {@link message}'s body when it is sealed: a matching cipher decrypts
  * it; no cipher (or a mismatched one) leaves the ciphertext standing with
- * `undecryptable` set. A plaintext body is returned untouched — rooms may mix
- * encrypted and plain senders while they migrate. */
+ * `undecryptable` set. A plaintext body is returned untouched with
+ * `sealed: false` — rooms may mix encrypted and plain senders while they
+ * migrate, and a keyed receiver can tell the two apart. */
 function openRoomMessage(message: RoomMessage, event: Event, cipher?: RoomCipher): RoomMessage {
 	if (!isEncryptedRoomText(message.content)) {
-		return message;
+		return { ...message, sealed: false };
 	}
 	if (!cipher) {
-		return { ...message, undecryptable: true };
+		return { ...message, sealed: true, undecryptable: true };
 	}
 	// v2 binds the whole envelope; legacy v1 bound the room id only. The
 	// prefix decides which binding to check against — a v2 body never falls
@@ -314,9 +320,9 @@ function openRoomMessage(message: RoomMessage, event: Event, cipher?: RoomCipher
 		? eventSealAad(event)
 		: message.h || undefined;
 	try {
-		return { ...message, content: cipher.decrypt(message.content, aad) };
+		return { ...message, sealed: true, content: cipher.decrypt(message.content, aad) };
 	} catch {
-		return { ...message, undecryptable: true };
+		return { ...message, sealed: true, undecryptable: true };
 	}
 }
 

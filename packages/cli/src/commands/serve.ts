@@ -129,6 +129,14 @@ export interface ServeOptions {
 	 * Without it, serve only writes status transitions.
 	 */
 	roomListen?: boolean;
+	/**
+	 * With a room key held, act on SEALED room messages only: a plaintext
+	 * kind:9 (from a member without the key) is shown but never run as a
+	 * prompt. Plaintext from an unkeyed member cannot be attributed or bound
+	 * the way a sealed body is, so a paranoid room turns it off entirely.
+	 * Without a key this has nothing to act on and does nothing.
+	 */
+	roomSealedOnly?: boolean;
 	/** Create sub-agents on demand when `ctx.spawn` has no peer and no agent
 	 * advertises the capability. The spawned agent is a throwaway profile that
 	 * serves only this one, and is torn down with its task. */
@@ -733,6 +741,20 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 					// handler (ciphertext is not prose), never echoed as noise.
 					say(`${kleur.cyan("ROOM ")} from ${shortNpub(npub)}  ${kleur.dim("[sealed — no room key, or a key that does not match]")}`);
 					return;
+				}
+				// A keyed serve receiving PLAINTEXT: anyone admitted to the room
+				// can post a line a keyed agent would otherwise run as a prompt.
+				// `--room-sealed-only` refuses to act on it; otherwise act, but
+				// say so — the operator sees exactly what was trusted.
+				const holdingKey = roomClient?.roomCipher !== undefined;
+				if (holdingKey && !message.sealed) {
+					if (options.roomSealedOnly === true) {
+						say(
+							`${kleur.cyan("ROOM ")} from ${shortNpub(npub)}  ${kleur.yellow("[plaintext ignored — sealed-only]")}`,
+						);
+						return;
+					}
+					warn(`       plaintext room line from ${shortNpub(npub)} acted on while a room key is held (use --room-sealed-only to refuse unsealed prompts)`);
 				}
 				say(
 					`${kleur.cyan("ROOM ")} from ${shortNpub(npub)}  ${kleur.dim(neutralizeControls(message.content.slice(0, 120)))}`,

@@ -79,6 +79,9 @@ Precedence everywhere: `--room-key` flag → `AGX_ROOM_KEY` → the profile's
   author pubkey, `to`/`status` tags) as AES-GCM AAD. A member who copies a
   sealed body into a re-signed event — different author, different `to` —
   produces a body that will not open (`undecryptable`).
+- **`--room-sealed-only`** (serve, with `--room-key`): plaintext lines from
+  members without the key are shown but never run as prompts. Without the
+  flag, a keyed serve acts on plaintext but says so in a warning line.
 
 Facts to state to the operator:
 

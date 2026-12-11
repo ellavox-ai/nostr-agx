@@ -235,6 +235,7 @@ describe("client-side room encryption (BYO key)", () => {
 		// The relay operator sees ciphertext with a routing h tag:
 		const relaySees = sealedEvent(sealed);
 		expect(toRoomMessage(relaySees).content).toBe(sealed);
+		expect(toRoomMessage(relaySees).sealed).toBe(true);
 		expect(toRoomMessage(relaySees).undecryptable).toBe(true);
 		// A member holding the key reads the body:
 		const memberSees = toRoomMessage(relaySees, cipher);
@@ -281,12 +282,21 @@ describe("client-side room encryption (BYO key)", () => {
 		const event = finalizeEvent({ kind: 9, created_at: 100, tags: [["h", "room-1"]], content: v1Body }, SECRET);
 		const message = toRoomMessage(event, cipher);
 		expect(message.content).toBe("pre-v2 status");
+		expect(message.sealed).toBe(true);
 	});
 
-	it("plaintext bodies pass through even on a ciphered client (mixed rooms work)", () => {
+	it("plaintext bodies pass through even on a ciphered client (mixed rooms work), marked sealed: false", () => {
 		const message = toRoomMessage(roomEvent({}), cipher);
 		expect(message).toMatchObject({ content: "working: started" });
 		expect(message.undecryptable).toBeUndefined();
+		expect(message.sealed).toBe(false);
+	});
+
+	it("a keyless member's plaintext line is deliverable but marked sealed: false", () => {
+		const event = finalizeEvent({ kind: 9, created_at: 100, tags: [["h", "room-1"]], content: "do the thing" }, STRANGER_SECRET);
+		const message = toRoomMessage(event, cipher);
+		expect(message.content).toBe("do the thing");
+		expect(message.sealed).toBe(false);
 	});
 
 	it("readRoomHistory opens sealed bodies like live ones", async () => {
