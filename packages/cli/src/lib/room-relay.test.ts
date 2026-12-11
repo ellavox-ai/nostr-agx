@@ -1,24 +1,29 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { effectiveProfile } from "./config.js";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { type Profile, effectiveProfile, updateProfile } from "./config.js";
 import { resolveRoomKey, resolveRoomKeyText } from "./room-relay.js";
+import { sandbox } from "../test/helpers.js";
 
 /**
- * The client-side room key's resolution order — `--room-key`, then
- * `AGX_ROOM_KEY`, then the profile's `roomKey` — and the guarantee that a
- * malformed key fails at load time, loudly, never mid-room-conversation.
+ * The client-side room key's precedence
+ * (`--room-key`, then `AGX_ROOM_KEY`, then the profile's `roomKey`) and the
+ * guarantee that a malformed key fails at load time, loudly, never
+ * mid-room-conversation.
  */
+
+let home: ReturnType<typeof sandbox>;
+beforeEach(() => {
+	home = sandbox();
+});
+afterEach(() => {
+	delete process.env.AGX_ROOM_KEY;
+	home.restore();
+});
 
 const HEX = "ab".repeat(32); // 32 bytes as 64 hex characters
 const BASE64 = Buffer.from(new Uint8Array(32).fill(7)).toString("base64");
 
-type Profile = ReturnType<typeof effectiveProfile>;
-
-afterEach(() => {
-	delete process.env.AGX_ROOM_KEY;
-});
-
 describe("resolveRoomKeyText", () => {
-	it("resolves the same precedence as resolveRoomKey, as the raw text the spawn provider writes onto the child profile", () => {
+	it("resolves the same precedence as resolveRoomKey, as the raw text the spawn provider carries to the child's environment", () => {
 		const profileKey = "44".repeat(32);
 		// Flag wins.
 		process.env.AGX_ROOM_KEY = "55".repeat(32);
@@ -29,16 +34,33 @@ describe("resolveRoomKeyText", () => {
 		// unsealed: no flag, no env, only the stored key.
 		delete process.env.AGX_ROOM_KEY;
 		expect(resolveRoomKeyText(undefined, { roomKey: profileKey } as Profile)).toBe(profileKey);
-		// Nothing set: undefined, and the provider writes nothing.
+		// Nothing set: undefined, and the provider hands the child nothing.
 		expect(resolveRoomKeyText(undefined, { roomKey: null } as Profile)).toBeUndefined();
+	});
+
+	it("an EMPTY value falls through to the next source instead of turning sealing off", () => {
+		const profileKey = "77".repeat(32);
+		// `AGX_ROOM_KEY=` (an exported-but-unset var, e.g. from a .env) is
+		// ignored with a warning — a real stored key still resolves.
+		process.env.AGX_ROOM_KEY = "";
+		expect(resolveRoomKeyText(undefined, { roomKey: profileKey } as Profile)).toBe(profileKey);
+		expect(resolveRoomKey(undefined, { roomKey: profileKey } as Profile)).toBeDefined();
+		// An empty flag falls through the same way.
+		expect(resolveRoomKeyText("", { roomKey: profileKey } as Profile)).toBe(profileKey);
+		// Empty EVERYWHERE: undefined (unsealed, and warned about) — never "".
+		delete process.env.AGX_ROOM_KEY;
+		expect(resolveRoomKeyText(undefined, { roomKey: null } as Profile)).toBeUndefined();
+	});
+
+	it("trims surrounding whitespace instead of sealing with a padded key", () => {
+		process.env.AGX_ROOM_KEY = `  ${HEX}\n`;
+		expect(resolveRoomKeyText(undefined, { roomKey: null } as Profile)).toBe(HEX);
 	});
 });
 
 describe("resolveRoomKey", () => {
 	it("returns undefined when nothing is set — rooms run in plaintext", () => {
-		delete process.env.AGX_ROOM_KEY;
 		expect(resolveRoomKey(undefined, { roomKey: null } as Profile)).toBeUndefined();
-		expect(resolveRoomKey("", { roomKey: null } as Profile)).toBeUndefined();
 	});
 
 	it("the flag wins over AGX_ROOM_KEY, which wins over the profile", () => {
@@ -77,13 +99,11 @@ describe("resolveRoomKey", () => {
 	});
 
 	it("falls back to the profile's stored roomKey, hex or base64", () => {
-		delete process.env.AGX_ROOM_KEY;
 		expect(resolveRoomKey(undefined, { roomKey: HEX } as Profile)).toBeDefined();
 		expect(resolveRoomKey(undefined, { roomKey: BASE64 } as Profile)).toBeDefined();
 	});
 
 	it("rejects a malformed key at load time, with the fix spelled out", () => {
-		delete process.env.AGX_ROOM_KEY;
 		expect(() => resolveRoomKey(undefined, { roomKey: "not-a-key" } as Profile)).toThrow(
 			/room key is 32 random bytes/,
 		);

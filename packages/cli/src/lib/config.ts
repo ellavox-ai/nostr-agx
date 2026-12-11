@@ -312,9 +312,10 @@ export function effectiveProfile(name: string): Profile {
 			? process.env.AGX_RELAY.split(",").map((r) => r.trim())
 			: stored.relays,
 		// Client-side room encryption (BYO key): env first, then the stored
-		// key. Resolved to a cipher at use time (lib/room-relay.ts) and never
-		// printed — `config show` masks it like any other secret.
-		roomKey: process.env.AGX_ROOM_KEY ?? stored.roomKey,
+		// key. An EMPTY env value never shadows the stored one (an exported-
+		// but-unset AGX_ROOM_KEY= must not silently turn sealing off) — the
+		// same fall-through the key resolver applies at use time.
+		roomKey: process.env.AGX_ROOM_KEY?.trim() ? process.env.AGX_ROOM_KEY!.trim() : stored.roomKey,
 		tailscale: {
 			...stored.tailscale,
 			// Per-run opt-in/out, without rewriting the profile.

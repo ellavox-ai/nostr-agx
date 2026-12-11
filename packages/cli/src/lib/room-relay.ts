@@ -6,8 +6,13 @@ import { type Profile, effectiveProfile } from "./config.js";
 import { configError } from "./errors.js";
 import type { RoomEvents } from "./room-reporter.js";
 import { rememberSecret } from "./secrets.js";
+import { warn } from "./output.js";
 import { HANDSHAKE_TIMEOUT_MS, withHandshakeTimeout } from "./transport.js";
 import { tailscaleRelayProxyForProfile } from "./tailscale/index.js";
+
+/** Set once the "this room runs UNSEALED" warning has been printed — the
+ * warning is for operators, not for every client this process builds. */
+let unsealedWarned = false;
 
 /**
  * Where the room commands find their Buzz relay. Precedence: an explicit
@@ -73,18 +78,35 @@ export function resolveRoomEvents(flag: string | undefined, profile: Profile): R
 /**
  * The room key TEXT itself (hex/base64), by the same precedence
  * {@link resolveRoomKey} uses. The spawn provider needs the raw value: it
- * writes it into the spawned profile's config so a sub-agent sealed into a
- * room can READ (and seal) under the same key even when the parent's key came
- * from `--room-key` or the profile — not only when it happened to ride
- * `AGX_ROOM_KEY` in the environment.
+ * carries it to the spawned serve as `AGX_ROOM_KEY` in the child's
+ * environment, so a sub-agent sealed into a room can READ (and seal) under
+ * the same key even when the parent's key came from `--room-key` or the
+ * profile — not only when it happened to ride `AGX_ROOM_KEY` in the
+ * environment.
+ *
+ * An EMPTY value (an exported-but-unset `AGX_ROOM_KEY=`, a quoted-`""`
+ * `--room-key`) never turns sealing off silently: it is ignored with a
+ * warning and resolution falls through to the next source.
  */
 export function resolveRoomKeyText(flag: string | undefined, profile: Profile): string | undefined {
-	const value = flag ?? process.env.AGX_ROOM_KEY ?? profile.roomKey;
-	if (value === undefined || value === null || value === "") {
-		return undefined;
+	const sources: [string, string | null | undefined][] = [
+		["--room-key", flag],
+		["AGX_ROOM_KEY", process.env.AGX_ROOM_KEY],
+		["the profile's roomKey", profile.roomKey],
+	];
+	for (const [source, value] of sources) {
+		if (value === undefined || value === null) {
+			continue;
+		}
+		const text = value.trim();
+		if (text === "") {
+			warn(`An empty ${source} is ignored — resolving the room key from the next source (an empty value must not silently turn sealing off).`);
+			continue;
+		}
+		rememberSecret(text);
+		return text;
 	}
-	rememberSecret(value);
-	return value;
+	return undefined;
 }
 
 /**
@@ -103,6 +125,15 @@ export function resolveRoomKeyText(flag: string | undefined, profile: Profile): 
 export function resolveRoomKey(flag: string | undefined, profile: Profile): RoomCipher | undefined {
 	const value = resolveRoomKeyText(flag, profile);
 	if (value === undefined) {
+		// A room that runs UNSEALED on a relay someone else hosts is readable
+		// by the operator and anyone else with relay read access — say so
+		// once per process, so the choice is on the record.
+		if (!unsealedWarned) {
+			unsealedWarned = true;
+			warn(
+				"No room key resolved: room bodies travel UNSEALED. Anyone who can read the relay — its operator included — can read this room. Seal it with:\n    export AGX_ROOM_KEY=<key>        (or --room-key / config set roomKey; agx room keygen makes one)",
+			);
+		}
 		return undefined;
 	}
 	try {
