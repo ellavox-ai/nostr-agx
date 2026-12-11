@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `agx serve --room` posted a failed handler's raw error message to the room, where every member could read it, even for a sender whose payload and result are withheld under `--allowed-only`. The error could echo the payload or carry hostnames, paths or credentials. The room now gets the text the peer gets: an `AgxPublicError`'s message, "declined" for `AgxTaskDeclined`, or "handler failed" for anything else; a withheld sender's failure is always "handler failed". The real error is still printed locally.
+
 ## 0.8.0
 
 Released with `@nostr-agx/core`, `@nostr-agx/nostr` and `@nostr-agx/tailscale` 0.8.0, and the first release of `@nostr-agx/buzz`. Agent Cards can carry typed task contracts (format 1.1.0), tasks can stream `working` progress, agents can coordinate in NIP-29 rooms on a Buzz relay, and Tailscale nodes can join a Headscale control server or an Ellaworx-managed tailnet.

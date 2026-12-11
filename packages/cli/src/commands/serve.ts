@@ -23,7 +23,7 @@ import {
 import { heading, info, kv, say, shortNpub, warn } from "../lib/output.js";
 import { profileDir } from "../lib/paths.js";
 import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
-import { RoomStatusReporter, shouldReactToRoomMessage } from "../lib/room-reporter.js";
+import { RoomStatusReporter, roomFailureReason, shouldReactToRoomMessage } from "../lib/room-reporter.js";
 import {
 	ActivityHub,
 	ConsoleActivitySink,
@@ -852,8 +852,12 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 										String(error instanceof Error ? error.message : error),
 									).slice(0, 500)}`,
 						);
+						// The room is told what the peer is told, never the raw error:
+						// it may carry internals or echo the payload, and the room is a
+						// wider audience than the peer.
+						const reason = roomFailureReason(error, withhold);
 						for (const reporter of taskReports) {
-							await reporter.failed(task, error instanceof Error ? error.message : String(error));
+							await reporter.failed(task, reason);
 						}
 						throw error;
 					}
