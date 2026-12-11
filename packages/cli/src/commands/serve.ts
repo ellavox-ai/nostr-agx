@@ -30,6 +30,7 @@ import {
 	JsonlActivitySink,
 	createActivityContext,
 	activityJournalPath,
+	type ActivityEvent,
 	type ActivitySink,
 	type HandlerActivityContext,
 } from "../lib/activity.js";
@@ -314,6 +315,16 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 		new ConsoleActivitySink((line) => say(kleur.dim(`ACT   ${neutralizeControls(line)}`))),
 		new JsonlActivitySink(activityJournalPath(profileDir(profileName))),
 	];
+	// The durable activity journal, held out so the room reporters can record
+	// a LOST room post in it (see RoomStatusReporterOptions.lost).
+	const activityJournal = activitySinks[1] as JsonlActivitySink;
+	/** A room post that was refused or failed: the room is the shared record,
+	 * so the gap must be visible somewhere durable — stderr AND the journal,
+	 * regardless of --verbose (the reporter's logger is off by default). */
+	const reportLostRoomLine = async (event: ActivityEvent): Promise<void> => {
+		warn(neutralizeControls(event.text));
+		await activityJournal.emit(event);
+	};
 
 	// Room coordination: a pinned `--room` (every task) or the profile's local
 	// `rooms` bindings (capability → room, consulted per task). Bindings are
@@ -379,6 +390,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			logger,
 			events: resolveRoomEvents(options.roomEvents, profile),
 			name: displayName,
+			lost: reportLostRoomLine,
 		});
 		await publishRoomProfile(roomClient);
 		boundReporters.push({ room: options.room, reporter: roomReporter });
@@ -411,6 +423,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 					logger,
 					events: binding.events ?? profileEvents,
 					name: displayName,
+					lost: reportLostRoomLine,
 				});
 				boundReporters.push({ capability: binding.capability, room: binding.room, reporter });
 				await publishRoomProfile(bindingClient);
