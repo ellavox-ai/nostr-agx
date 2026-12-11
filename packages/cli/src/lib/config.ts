@@ -658,9 +658,13 @@ export function coerceSettableValue(
 		try {
 			decodeRoomKey(value);
 		} catch (error) {
+			// A near-miss (a truncated paste, an nsec1… pasted into the wrong
+			// command) must never be echoed back — into the terminal or the
+			// logs. Remember it for redaction, name the problem, quote nothing.
+			rememberSecret(value);
 			throw usageError(
-				`"${value}" is not a room encryption key: ${error instanceof Error ? error.message : String(error)}.`,
-				"Generate one with: agx room keygen\n  (null clears the key — rooms then run in plaintext)",
+				"The value given for roomKey is not a room encryption key.",
+				`(${error instanceof Error ? error.message : String(error)})\nGenerate one with: agx room keygen\n  (null clears the key — rooms then run in plaintext)`,
 			);
 		}
 		return { roomKey: value.trim() };
