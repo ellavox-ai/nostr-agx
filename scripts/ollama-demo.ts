@@ -738,6 +738,10 @@ async function main(): Promise<void> {
 			"--room", roomId,
 			...(setup.tailscale ? ["--tailscale"] : []),
 			...(MODE === "ondemand" ? ["--spawn-new", "--spawn-handler", RUNNER] : []),
+			// The spawned sub-agents must be ADMITTED by the room relay too:
+			// give each a fresh time-bounded attestation of its own (the
+			// parent's is signed for the parent's key and would not verify).
+			...(setup.attestOwner ? ["--spawn-owner", setup.attestOwner] : []),
 			"--handler", RUNNER,
 		]),
 	);
