@@ -722,6 +722,11 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			onEose: () => {
 				roomHistoryDone = true;
 			},
+			onClosed: (reason) => {
+				warn(
+					`       the room relay ended the subscription: ${neutralizeControls(reason.slice(0, 200))}. Not listening to the room until the connection is made again or serve restarts.`,
+				);
+			},
 			onMessage: (message) => {
 				// Only messages meant for this serve are remembered: its own
 				// status lines would otherwise fill the set.
