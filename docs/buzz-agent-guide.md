@@ -249,10 +249,13 @@ buzz.subscribeRoom(client, {
     if (m.pubkey === meHex) return;                           // never echo own lines
     const body = m.undecryptable
       ? `[sealed — no/mismatched room key] ${m.content.slice(0, 64)}…`
-      : m.content;
+      : m.sealed === false
+        ? `[UNSEALED — posted in plaintext] ${m.content}`     // the room is the record: mark what was never sealed
+        : m.content;
     const text =
       `*buzz-audit* room \`${m.h.slice(0, 8)}\` author \`${m.pubkey.slice(0, 8)}…\`` +
-      ` status \`${m.status ?? "chat"}\` ts \`${new Date(m.createdAt * 1000).toISOString()}\`\n` +
+      ` status \`${m.status ?? "chat"}\` sealed \`${m.sealed ?? "unknown"}\`` +
+      ` ts \`${new Date(m.createdAt * 1000).toISOString()}\`\n` +
       `${body}\n(event \`${m.eventId}\`)`;
     const res = await fetch(process.env.SLACK_WEBHOOK_URL, {
       method: "POST",

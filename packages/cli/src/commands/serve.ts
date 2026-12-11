@@ -711,12 +711,15 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	// --room-listen: subscribe to the room's kind 9 traffic and let the handler
 	// run the conversation. The module may reserve a `room.message` hook:
 	//   room.message: (message, ctx) => string | { text, status?, to? } | undefined
-	// `message` = { text, from, npub, eventId, channelId, status, to }; `ctx` is
-	// the same activity context the capability handlers get (log, progress,
-	// notify, spawn). Whatever the hook returns is posted back into the room —
-	// addressed to the sender and tagged `agent`, so the addressee can react
-	// while other listeners stay quiet. Undefined posts nothing. Actual task
-	// payloads still travel the 1:1 transport, never the room.
+	// `message` = { text, from, npub, eventId, channelId, status, to, sealed };
+	// `ctx` is the same activity context the capability handlers get (log,
+	// progress, notify, spawn). `sealed` says whether the body was sealed (and
+	// opened under this serve's room key) — the room is the shared record, so
+	// a handler that forwards lines onward should carry the mark. Whatever the
+	// hook returns is posted back into the room — addressed to the sender and
+	// tagged `agent`, so the addressee can react while other listeners stay
+	// quiet. Undefined posts nothing. Actual task payloads still travel the
+	// 1:1 transport, never the room.
 	const roomListenerHook = options.roomListen === true ? handlers[ROOM_LISTENER_HOOK] : undefined;
 	if (options.roomListen === true && !roomListenerHook) {
 		warn(
@@ -734,6 +737,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 						channelId: string;
 						status: string | null;
 						to: string | null;
+						sealed: boolean;
 					},
 					ctx: HandlerActivityContext,
 			  ) => unknown)
@@ -794,6 +798,10 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 								channelId: roomId,
 								status: message.status,
 								to: message.to,
+								// Was this line sealed (and opened under the room key)?
+								// The room is the shared record: a handler that forwards
+								// lines onward should carry the mark.
+								sealed: message.sealed === true,
 							},
 							createActivityContext({
 								hub: activityHub,
