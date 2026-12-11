@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- `agx serve` could stop running new tasks, run fewer at once than it should, or leave a task waiting forever, when a handler had more than one `ctx.spawn` waiting at once, or finished or failed while one was still unanswered. The same applied to `request()` with `spawnOf` in `@nostr-agx/core`. A task now takes back at most one slot, and none after it has finished.
 - `agx serve --room` posted a failed handler's raw error message to the room, where every member could read it, even for a sender whose payload and result are withheld under `--allowed-only`. The error could echo the payload or carry hostnames, paths or credentials. The room now gets the text the peer gets: an `AgxPublicError`'s message, "declined" for `AgxTaskDeclined`, or "handler failed" for anything else; a withheld sender's failure is always "handler failed". The real error is still printed locally.
 
 ## 0.8.0
