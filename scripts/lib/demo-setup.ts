@@ -33,6 +33,7 @@
  * dials through its own node.
  */
 import { cpSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,6 +42,8 @@ const REPO = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const require2 = createRequire(import.meta.url);
 
 export const AGX_RELAY_URL = "ws://127.0.0.1:7447";
+/** The default port of the local AGX relay (the demos' payload transport). */
+const AGX_RELAY_PORT_DEFAULT = 7447;
 
 const TAILSCALE =
 	process.env.DEMO_TAILSCALE === "1";
@@ -100,11 +103,6 @@ if (!process.env.DEMO_BUZZ_URL && process.env.DEMO_BUSS_URL) {
 	);
 }
 
-
-/** The owner-profile copies this demo made (each holds a private key). */
-const ownerCopies: string[] = [];
-let exitHookInstalled = false;
-
 export interface DemoSetup {
 	/** Tailscale (bundled tsnet) mode is on. */
 	tailscale: boolean;
@@ -112,6 +110,10 @@ export interface DemoSetup {
 	payloadRelayUrl: string;
 	/** Whether the demo must start (and owns) the local AGX relay. */
 	localRelayNeeded: boolean;
+	/** The port this run's own local relay must listen on — the default 7447
+	 * when free, else the next free port (a relay some other process owns is
+	 * never killed). Set by {@link DemoSetup.ownLocalRelay}. */
+	localRelayPort: number;
 	/** The attesting relay member, or null in non-attested mode. */
 	attestOwner: string;
 	/** Seconds of validity for every attestation this run mints. */
@@ -137,9 +139,26 @@ export interface DemoSetup {
 	 * traffic is gift-wrapped only; other kinds are irrelevant). Loud on
 	 * failure, with the relay's refusal verbatim. */
 	probePayloadRelay(wsImpl: unknown | undefined, deadlineMs: number): Promise<void>;
-	/** Kill leftover `agx relay` processes from earlier runs (local-relay
-	 * demos only — in tailscale mode the payload relay is remote). */
-	ownLocalRelay(): void;
+	/** Pick the port this run's own relay listens on: the default 7447 when
+	 * free, else the next free port (which the payload-relay URL then aims
+	 * at). Nothing that belongs to another process is ever killed — a relay
+	 * some earlier run left behind keeps running, and the demo moves over. */
+	ownLocalRelay(): Promise<void>;
+}
+
+/** The owner-profile copies this demo made (each holds a private key). */
+const ownerCopies: string[] = [];
+let exitHookInstalled = false;
+
+/** Whether `port` is free to listen on right now. */
+function portFree(port: number): Promise<boolean> {
+	return new Promise((resolve) => {
+		const server = createServer();
+		server.once("error", () => resolve(false));
+		server.listen(port, "127.0.0.1", () => {
+			server.close(() => resolve(true));
+		});
+	});
 }
 
 export function demoSetup(): DemoSetup {
@@ -150,10 +169,11 @@ export function demoSetup(): DemoSetup {
 
 	let scriptNode: { url: string; stop(): Promise<void> } | null = null;
 
-	return {
+	const setup: DemoSetup = {
 		tailscale: TAILSCALE,
 		payloadRelayUrl: PAYLOAD_RELAY_URL,
 		localRelayNeeded: !TAILSCALE,
+		localRelayPort: AGX_RELAY_PORT_DEFAULT,
 		attestOwner: ATTEST_OWNER,
 		attestTtl: ATTEST_TTL,
 
@@ -300,16 +320,30 @@ export function demoSetup(): DemoSetup {
 			return run();
 		},
 
-		ownLocalRelay(): void {
-			if (TAILSCALE) return;
-			const { execSync } = require2("node:child_process") as typeof import("node:child_process");
-			try {
-				execSync("pkill -f 'dist/agx.js relay'", { stdio: "ignore" });
-			} catch {
-				// none running
-			}
+		ownLocalRelay(): Promise<void> {
+			if (TAILSCALE) return Promise.resolve();
+			const find = async (): Promise<void> => {
+				for (let port = 7447; port < 7447 + 50; port++) {
+					if (await portFree(port)) {
+						if (port !== AGX_RELAY_PORT_DEFAULT) {
+							// The default port is taken by something we do not own —
+							// aim this run's relay (and every payload dial) at the
+							// free one instead of killing the occupier.
+							setup.payloadRelayUrl = `ws://127.0.0.1:${port}`;
+						}
+						setup.localRelayPort = port;
+						return;
+					}
+				}
+				die(
+					"No free port found in 7447..7496 for the local AGX relay.",
+					"(stop the stale relay yourself, or free a port in that range)",
+				);
+			};
+			return find();
 		},
 	};
+	return setup;
 }
 
 /** Where the demos' own BuzzClients get the proxied WebSocket (tailscale) —

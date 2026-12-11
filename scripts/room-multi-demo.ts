@@ -432,12 +432,13 @@ async function main(): Promise<void> {
 	} else {
 		// The payload relay must be OURS, and stay ours: reusing one that an
 		// earlier run started means losing it when that run exits — every later
-		// publish then fails mid-flight. Kill stragglers, start one this run owns.
-		setup.ownLocalRelay();
-		await sleep(500);
-		startBackground("agx-relay", ["relay"]);
-		await until(() => portOpen(7447), 15_000, "the AGX payload relay");
-		note(`Started the AGX payload relay on ${setup.payloadRelayUrl} (stale relays pkilled — this run owns it).`);
+		// publish then fails mid-flight. Aim this run's relay at a port WE own —
+		// the default 7447 when free, the next free port otherwise. A relay some
+		// other process left listening is never killed: it is not ours to kill.
+		await setup.ownLocalRelay();
+		startBackground("agx-relay", ["relay", "--port", String(setup.localRelayPort)]);
+		await until(() => portOpen(setup.localRelayPort), 15_000, "the AGX payload relay");
+		note(`Started the AGX payload relay on ${setup.payloadRelayUrl} (a port this run owns; nothing of anyone else's was killed).`);
 	}
 
 	heading("Four identities and their trust edges");

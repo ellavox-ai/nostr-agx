@@ -564,12 +564,13 @@ async function main(): Promise<void> {
 		// earlier run started it — when that run exits it takes the relay down, and
 		// this run's every later publish fails mid-flight (subtask publishes, the
 		// failure reply — a runaway of "publish failed" and a 300 s timeout).
-		// Kill stragglers, then start one this script owns and reaps.
-		setup.ownLocalRelay();
-		await sleep(500);
-		startBackground("agx-relay", ["relay"]);
-		await until(() => portOpen(7447), 15_000, "the AGX payload relay");
-		note(`Started the AGX payload relay on ${setup.payloadRelayUrl} (stale relays pkilled — this run owns it).`);
+		// Aim this run's relay at a port WE own — the default 7447 when free, the
+		// next free port otherwise. A relay some other process left listening is
+		// never killed: it is not ours to kill.
+		await setup.ownLocalRelay();
+		startBackground("agx-relay", ["relay", "--port", String(setup.localRelayPort)]);
+		await until(() => portOpen(setup.localRelayPort), 15_000, "the AGX payload relay");
+		note(`Started the AGX payload relay on ${setup.payloadRelayUrl} (a port this run owns; nothing of anyone else's was killed).`);
 	}
 	await waitForOllama();
 	note(`Ollama answered at ${OLLAMA_HOST} with model ${OLLAMA_MODEL}.`);

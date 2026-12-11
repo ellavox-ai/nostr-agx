@@ -418,7 +418,7 @@ async function main(): Promise<void> {
 	say("");
 	say("> Every `agx` command below runs the checkout's build from the repository root: `npx agx …`, equivalently `pnpm exec agx …` (`node_modules/.bin/agx` → `packages/cli/dist/agx.js`; `pnpm install && pnpm build` first).");
 	note(`Scratch AGX_HOME: \`${home}\` (throwaway identities; the operator's ~/.agx is untouched${setup.attestOwner ? ` — except that \`${setup.attestOwner}\` is COPIED in to mint the attestations` : ""}).`);
-	note(`Room traffic → the detected self-hosted Buzz relay; task payloads → the payload relay (${setup.payloadRelayUrl}). The room only ever carries coordination. The resolved URLs are printed after preflight.`);
+	note(`Room traffic → the detected self-hosted Buzz relay; task payloads → the payload relay (its resolved URL is printed after preflight). The room only ever carries coordination.`);
 	if (setup.tailscale) {
 		note("Tailscale mode: every relay dial goes through a bundled tsnet SOCKS5 node — one for this script, one per agx profile (enrolled from the reusable auth key in the environment; the key itself is never written into the scratch AGX_HOME).");
 	}
@@ -447,8 +447,9 @@ async function main(): Promise<void> {
 		note(`The probe runs as \`${PROBE_PROFILE}\`, attested by \`${setup.attestOwner}\` (any kind, bounded).`);
 	}
 	await detectRelay();
-	// A previous run's local relay would steal the payload port silently.
-	setup.ownLocalRelay();
+	// Aim this run's own relay at a port we own (the default 7447 when free)
+	// BEFORE anything is configured against the payload relay URL.
+	await setup.ownLocalRelay();
 	await sleep(500);
 	await detectRelay();
 	note(`Buzz relay reachable at ${BUZZ_URL}${TLS_CERT ? ` (trusting ${TLS_CERT})` : " (plain)"} (NIP-42 handshake round-trip succeeded${setup.tailscale ? ", through the tsnet proxy" : ""}).`);
@@ -587,8 +588,8 @@ async function main(): Promise<void> {
 	);
 
 	if (setup.localRelayNeeded) {
-		const localRelay = startBackground("agx-relay", ["relay"]);
-		await until(async () => portOpen(7447), 15_000, "the local AGX relay");
+		const localRelay = startBackground("agx-relay", ["relay", "--port", String(setup.localRelayPort)]);
+		await until(async () => portOpen(setup.localRelayPort), 15_000, "the local AGX relay");
 		note(`The built-in local relay is up on ${setup.payloadRelayUrl} — this is the payload transport.`);
 	} else {
 		note(`The payload transport is the tailnet relay at ${setup.payloadRelayUrl}; every agx dial goes through its profile's tsnet node.`);
