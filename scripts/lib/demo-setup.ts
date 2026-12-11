@@ -32,7 +32,7 @@
  * every `agx` child opts in per profile (`tailscale enable --no-up`) and
  * dials through its own node.
  */
-import { cpSync, existsSync, readFileSync } from "node:fs";
+import { cpSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -100,6 +100,11 @@ if (!process.env.DEMO_BUZZ_URL && process.env.DEMO_BUSS_URL) {
 	);
 }
 
+
+/** The owner-profile copies this demo made (each holds a private key). */
+const ownerCopies: string[] = [];
+let exitHookInstalled = false;
+
 export interface DemoSetup {
 	/** Tailscale (bundled tsnet) mode is on. */
 	tailscale: boolean;
@@ -160,7 +165,20 @@ export function demoSetup(): DemoSetup {
 					"(pass DEMO_ATTEST_HOME=<dir> if it lives in another AGX_HOME)",
 				);
 			}
-			cpSync(source, join(home, "profiles", ATTEST_OWNER), { recursive: true });
+			const dest = join(home, "profiles", ATTEST_OWNER);
+			cpSync(source, dest, { recursive: true });
+			// The copy carries the OWNER's identity.json (a private key): it is
+			// deleted when this process exits, so the key does not linger in
+			// $TMPDIR after the demo.
+			ownerCopies.push(dest);
+			if (!exitHookInstalled) {
+				exitHookInstalled = true;
+				process.once("exit", () => {
+					for (const dir of ownerCopies) {
+						rmSync(dir, { recursive: true, force: true });
+					}
+				});
+			}
 		},
 
 		attestConditions(kinds: "any" | "kind=9"): string {
