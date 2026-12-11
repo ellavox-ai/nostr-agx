@@ -337,8 +337,10 @@ export interface RoomAttestOptions {
  *
  * The attestation is a reusable PUBLIC credential: the owner's SECRET is used
  * only here, in memory, and never stored — the stored value carries the
- * owner's pubkey and the signature. Bounded lifetime: pass
- * `created_at<...>` in the conditions and re-mint (revocation = stop minting).
+ * owner's pubkey and the signature. Bounded lifetime BY DEFAULT: 24 h
+ * (`created_at<…>`), because on Buzz the `kind=` clause does NOT narrow what
+ * the relay admits — a grant is relay-level read/write for its whole window.
+ * Pass `--conditions` to bound it differently; revoke by not re-minting.
  */
 export function roomAttestCommand(options: RoomAttestOptions = {}): void {
 	const profileName = resolveProfileName(options.profile);
@@ -346,7 +348,7 @@ export function roomAttestCommand(options: RoomAttestOptions = {}): void {
 	if (!ownerProfile) {
 		throw usageError(
 			"--owner is required: the profile whose membership backs this agent.",
-			"agx room attest --owner <ownerProfile> [--conditions kind=9]",
+			"agx room attest --owner <ownerProfile> [--conditions 'kind=9&created_at<…']",
 		);
 	}
 	const agentIdentity = loadIdentity(profileName);
@@ -359,7 +361,12 @@ export function roomAttestCommand(options: RoomAttestOptions = {}): void {
 			"NIP-OA forbids self-attestation: the owner must be a different profile (the relay member the agent belongs to).",
 		);
 	}
-	const conditions = options.conditions ?? "kind=9";
+	// The DEFAULT is time-bounded (24 h): a `kind=9`-only grant is not narrower
+	// on Buzz (the relay ignores `kind=` at admission and grants relay-level
+	// read/write), so an unbounded attestation is open-ended relay access
+	// through the owner's membership. `created_at<…>` is the real bound.
+	const defaultConditions = `kind=9&created_at<${Math.floor(Date.now() / 1000) + 24 * 3600}`;
+	const conditions = options.conditions ?? defaultConditions;
 	const attestation = mintOwnerAttestation(agentIdentity.publicKey, ownerFile.secretKeyHex, conditions);
 	updateProfile(profileName, { roomAttestation: attestation });
 	emitStdoutJson({
@@ -373,11 +380,12 @@ export function roomAttestCommand(options: RoomAttestOptions = {}): void {
 	say("");
 	kv("agent", `${profileName} (${agentIdentity.npub})`);
 	kv("owner", `${ownerProfile} (${toNpub(ownerFile.publicKey)})`);
-	kv("conditions", conditions || "(none — any event kind)");
+	kv("conditions", `${conditions}  (expires: ${new Date((Number(conditions.match(/created_at<(\d+)/)?.[1] ?? 0)) * 1000).toISOString()})`);
 	say("");
 	say("Stored in the profile's config; every room connection now presents it on its NIP-42 AUTH.");
 	say("The relay admits this agent through the owner's membership — no per-agent relay admission.");
-	say("Bound lifetime: re-mint with --conditions 'kind=9&created_at<…'; revoke by not re-minting.");
+	say("NOTE: on Buzz, `kind=` does NOT narrow the grant — admission is relay-level read/write; `created_at<…>` is the real bound.");
+	say("Re-mint to extend (same command); revoke by not re-minting — the attestation lapses when its window closes.");
 }
 
 function unknownRoom(channelId: string): AgxCliError {

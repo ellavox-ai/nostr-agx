@@ -334,7 +334,11 @@ describe.skipIf(!existsSync(AGX))("room lifecycle e2e", () => {
 		const minted = await agx("--profile", agent, "--json", "room", "attest", "--owner", owner);
 		expect(minted.code, minted.stderr).toBe(0);
 		const att = JSON.parse(minted.stdout) as { owner: string; conditions: string; attestation: string };
-		expect(att.conditions).toBe("kind=9");
+		// The default grant is TIME-BOUNDED (24h): a `kind=`-only attestation
+		// would be open-ended relay access through the owner (Buzz ignores
+		// `kind=` at admission).
+		expect(att.conditions).toMatch(/^kind=9&created_at<\d+$/);
+		expect(Number(att.conditions.match(/created_at<(\d+)/)![1]) * 1000).toBeGreaterThan(Date.now());
 		expect(att.attestation).toMatch(/^[0-9a-f]{128}$/);
 		expect(att.owner).toMatch(/^[0-9a-f]{64}$/);
 		// self-attestation is refused
@@ -355,7 +359,7 @@ describe.skipIf(!existsSync(AGX))("room lifecycle e2e", () => {
 		const authTag = authEvent.tags.find((t) => t[0] === "auth");
 		expect(authTag).toBeDefined();
 		expect(authTag![1]).toBe(att.owner);
-		expect(authTag![2]).toBe("kind=9");
+		expect(authTag![2]).toBe(att.conditions);
 		expect(authTag![3]).toBe(att.attestation);
 
 		const post = relay

@@ -124,20 +124,24 @@ relay serves writes to admitted pubkeys only. Staffing (`room staff`) grants
 `docs/nips/NIP-OA.md` in the Buzz checkout):
 
 ```sh
-npx agx --profile <agent> room attest --owner <member-profile>            # default: kind=9
+npx agx --profile <agent> room attest --owner <member-profile>            # default: kind=9, bounded to 24h (created_at<…)
 npx agx --profile <agent> room attest --owner <member-profile> \
-  --conditions 'kind=9&created_at<1780000000'                              # bounded lifetime
+  --conditions 'kind=9&created_at<1780000000'                              # a custom window
 ```
 
 Rules an agent must respect:
 
 - The owner's SECRET is used in memory at mint time only; the stored
   credential (owner pubkey + conditions + signature) is public material.
+- On Buzz, a `kind=` clause does NOT narrow the grant: admission is
+  relay-level read and write for the attestation's whole window. That is why
+  the default is time-bounded — `created_at<…>` is the real bound.
 - `kind=` clauses are single-valued — an agent that must publish SEVERAL
   kinds (e.g. a room owner: create 9007, staff 9000, settle 9002, post 9)
   needs a grant **without kind clauses** (time-bounded only) or one
   attestation per kind — one tag per event cannot carry two kind clauses.
-- Bound every grant with `created_at<…`; revoke by not re-minting.
+- Bound every grant with `created_at<…`; revoke by not re-minting (the
+  attestation lapses when its window closes).
 - The credential is verified against the profile's own key at load time — a
   credential minted for another profile fails loudly, not silently.
 - If the relay has **no** NIP-OA fallback, this is inert; the operator must
