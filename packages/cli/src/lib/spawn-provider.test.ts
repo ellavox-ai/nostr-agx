@@ -203,10 +203,11 @@ describe("LocalSpawnProvider cleanup", () => {
 		await agent.stop();
 		// The child's serve received it as AGX_ROOM_KEY...
 		expect(log).toContain(`ENV AGX_ROOM_KEY=${key}`);
-		// ...and the spawned profile holds a DURABLE copy too, so a "long"
-		// agent restarted outside its parent stays sealed (env beats it while
-		// the child runs; ephemeral profiles are deleted with the agent).
-		expect(effectiveProfile(profileName).roomKey).toBe(key);
+		// ...and the spawned profile holds NO copy of it: the key travels by
+		// environment only. The shared $AGX_HOME/config.json must not end up
+		// with a stale `profiles.<name>.roomKey` entry per spawn — one that
+		// would survive the child's teardown and outlive a key rotation.
+		expect(effectiveProfile(profileName).roomKey ?? null).toBeNull();
 		// The key never rode a child's argv (the ENV line is environment, not argv).
 		const argvLines = log.split("\n").filter((line) => line.startsWith("["));
 		expect(argvLines.join("\n")).not.toContain(key);

@@ -67,15 +67,17 @@ export interface LocalSpawnProviderOptions {
 	roomEvents?: "all" | "log" | "status";
 	/** The room key TEXT (resolved by whatever precedence the parent used —
 	 * flag, AGX_ROOM_KEY or profile.roomKey), delivered to the spawned agent
-	 * BOTH ways: as `AGX_ROOM_KEY` in the child's environment (the primary —
-	 * it wins the resolver's precedence while the child runs, and dies with
-	 * the process, so an ephemeral agent never keeps a key on disk) and as a
-	 * `roomKey` copy in the child profile (the durable fallback — a "long"
-	 * agent restarted outside its parent would otherwise come back unsealed).
+	 * BY ENVIRONMENT ONLY, as `AGX_ROOM_KEY` in the child's environment: it
+	 * wins the resolver's precedence while the child runs and dies with the
+	 * process, so a spawned profile never keeps a copy of the room's key on
+	 * disk. Nothing is written into the child's profile: a task-lifetime
+	 * child's directory is deleted when it stops, and even for a "long" child
+	 * the key stays wherever the operator chose to keep it (env, secret
+	 * store, or a `roomKey` it sets itself).
 	 * Without it the child posts its lifecycle and activity lines into a
 	 * sealed room UNSEALED: a spawned agent inherits the key only when it
-	 * rides the environment. Like the Tailscale credentials, the env copy is
-	 * never written into the spawned profile's secret store. */
+	 * rides the environment. Like the Tailscale credentials, the key never
+	 * rides a child's argv either (a `ps`-visible secret). */
 	roomKey?: string;
 	/** A profile on this host whose identity is a RELAY MEMBER: when set, every
 	 * spawned agent mints its own bounded NIP-OA attestation from it (`agx room
@@ -231,17 +233,13 @@ export class LocalSpawnProvider implements SpawnProvider {
 				if (this.options.roomEvents) {
 					agx(["config", "set", "roomEvents", this.options.roomEvents]);
 				}
-				// ALSO a profile copy: while the child runs, the env var wins
-				// (the resolver's precedence is flag → AGX_ROOM_KEY → roomKey),
-				// but a "long"-lifetime spawned agent that is ever RESTARTED
-				// outside its parent no longer inherits that environment — the
-				// stored key is what keeps it sealed then. An ephemeral (task)
-				// profile is deleted with the agent, so the copy never outlives
-				// a throwaway key. Written in-process, never via argv (a
-				// `config set` child would put the key in `ps`).
-				if (this.options.roomKey) {
-					updateProfile(name, { roomKey: this.options.roomKey });
-				}
+			// The room key travels BY ENVIRONMENT ONLY (same discipline as the
+			// Tailscale credentials above): the child's serve resolves it
+			// ahead of any stored key, and no copy of the room's key is ever
+			// written to the child's profile — a task-lifetime child's
+			// directory is deleted when it stops, and nothing the operator
+			// only handed over by flag or env lingers in the shared
+			// $AGX_HOME/config.json.
 				// Admission on a relay that gates writes by membership: mint THIS
 				// child its own attestation from an owner profile on this host
 				// (the parent's is signed for the parent's key and would not
