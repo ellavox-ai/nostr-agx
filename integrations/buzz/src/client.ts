@@ -88,6 +88,11 @@ export interface BuzzClientOptions {
 	 * never sent to the relay — with a cipher set, the relay only ever relays
 	 * ciphertext. */
 	roomCipher?: RoomCipher;
+	/** Hex pubkey of the signer's identity. With a `roomCipher` set, the v2
+	 * seal binds it into every body's AAD so a member cannot re-post a sealed
+	 * body under their own key or tags. Required to SEAL with a cipher; a
+	 * read-only client may omit it. */
+	pubkey?: string;
 	/** NIP-OA owner attestation (see owner-attestation.ts): the OWNER
 	 * authorizes THIS agent key to publish under its own authorship. Carried
 	 * as an `auth` tag on the NIP-42 AUTH event (kind 22242), so a relay's
@@ -208,6 +213,8 @@ export class BuzzClient {
 	/** The room cipher, when this client was built with one. Read by the room
 	 * layer (`room.ts`); see {@link BuzzClientOptions.roomCipher}. */
 	readonly roomCipher: RoomCipher | undefined;
+	/** The signer's hex pubkey, when provided (see BuzzClientOptions.pubkey). */
+	readonly pubkey: string | undefined;
 	private readonly signer: AgxSigner;
 	private readonly logger: AgxLogger | undefined;
 	private readonly wsImpl: unknown;
@@ -241,6 +248,7 @@ export class BuzzClient {
 	constructor(options: BuzzClientOptions) {
 		this.url = options.url;
 		this.roomCipher = options.roomCipher;
+		this.pubkey = options.pubkey;
 		this.ownerAttestation = options.ownerAttestation;
 		this.signer = options.signer;
 		this.logger = options.logger;

@@ -166,8 +166,8 @@ export async function connectRoomRelay(
 	// error: the relay would refuse it (owner ≠ signer → gate fails), and the
 	// operator deserves the reason at load time, not on the first publish.
 	let ownerAttestation = resolveRoomAttestation(profile);
+	const agentPubkey = await signer.getPublicKey();
 	if (ownerAttestation) {
-		const agentPubkey = await signer.getPublicKey();
 		if (!verifyOwnerAttestation(agentPubkey, ownerAttestation)) {
 			throw configError(
 				"The profile's roomAttestation does not verify for this profile's key (was it minted for another profile, or has the key changed?).",
@@ -181,6 +181,7 @@ export async function connectRoomRelay(
 		reconnect: false,
 		ca: loadRoomCa(options?.ca, profile),
 		roomCipher: resolveRoomKey(options?.key, profile),
+		pubkey: agentPubkey,
 		wsImpl: options?.wsImpl,
 		ownerAttestation,
 	});

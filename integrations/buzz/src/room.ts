@@ -2,7 +2,7 @@ import type { AgxLogger } from "@nostr-agx/core";
 import { normalizePubkey } from "@nostr-agx/nostr";
 import { type Event, type EventTemplate } from "nostr-tools";
 import { randomUUID } from "node:crypto";
-import { isEncryptedRoomText, type RoomCipher } from "./cipher.js";
+import { isEncryptedRoomText, ROOM_CIPHER_PREFIX, ROOM_SEAL_PREFIX, type RoomCipher } from "./cipher.js";
 import type { BuzzClient } from "./client.js";
 
 /**
@@ -64,8 +64,9 @@ export interface RoomMessage {
 	to: string | null;
 	createdAt: number;
 	/** The body was sealed and this client could not open it — no key is
-	 * configured, or the key did not match. `content` is the ciphertext as
-	 * received; the message is never dropped. */
+	 * configured, a key that does not match, or (v2) an envelope that does not
+	 * match the ciphertext's binding. `content` is the ciphertext as received;
+	 * the message is never dropped. */
 	undecryptable?: boolean;
 }
 
@@ -183,6 +184,46 @@ export function assertNotTaskEnvelope(text: string): void {
 	}
 }
 
+// ------------------------------------------------------------------- seals
+
+/**
+ * The v2 seal's additional authenticated data: the event envelope the
+ * ciphertext must belong to. The room's `h`, the kind, the AUTHOR's pubkey and
+ * the `to`/`status` tags are all bound — a member who copies a sealed body
+ * into a fresh event signed with their own key (different author, different
+ * `to`, any later time) produces a body that will not open: it arrives
+ * `undecryptable` instead of acting as the original author's words.
+ *
+ * The separator is a control character that cannot appear in a pubkey or a
+ * status word, so the fields cannot run together.
+ */
+export function roomSealAad(envelope: {
+	h: string;
+	kind: number;
+	/** Hex pubkey of the event's author. */
+	pubkey: string;
+	to?: string | null;
+	status?: string | null;
+}): string {
+	return [envelope.h, String(envelope.kind), envelope.pubkey, envelope.to ?? "", envelope.status ?? ""].join(
+		"\u001f",
+	);
+}
+
+/** The seal AAD for a kind:9 event as received — the same envelope
+ * {@link postStatus} bound at seal time, rebuilt from the event's own tags. */
+function eventSealAad(event: Event): string {
+	const tagValue = (name: string): string | null =>
+		event.tags.find((t) => t[0] === name && typeof t[1] === "string")?.[1] ?? null;
+	return roomSealAad({
+		h: tagValue("h") ?? "",
+		kind: event.kind,
+		pubkey: event.pubkey,
+		to: tagValue("to"),
+		status: tagValue("status"),
+	});
+}
+
 // ----------------------------------------------------------------- parsing
 
 /**
@@ -235,8 +276,9 @@ export function parseMembersReport(message: string): StaffReport {
 }
 
 /** Reduce a kind:9 event to a {@link RoomMessage}, opening a sealed body when
- * a cipher is given. The room's own `h` tag rides as the cipher's AAD — the
- * tags are signature-verified, so a body moved to another room fails its
+ * a cipher is given. The seal binds the event envelope as AAD (v2 — see
+ * {@link roomSealAad}; legacy v1 bodies bound the room's `h` only), so a body
+ * moved to another room, re-signed by another key, or re-tagged fails its
  * unseal and arrives `undecryptable` instead of misleading. */
 export function toRoomMessage(event: Event, cipher?: RoomCipher): RoomMessage {
 	const tagValue = (name: string): string | null =>
@@ -251,22 +293,28 @@ export function toRoomMessage(event: Event, cipher?: RoomCipher): RoomMessage {
 		to: tagValue("to"),
 		createdAt: event.created_at,
 	};
-	return openRoomMessage(message, cipher);
+	return openRoomMessage(message, event, cipher);
 }
 
 /** Open {@link message}'s body when it is sealed: a matching cipher decrypts
  * it; no cipher (or a mismatched one) leaves the ciphertext standing with
  * `undecryptable` set. A plaintext body is returned untouched — rooms may mix
  * encrypted and plain senders while they migrate. */
-function openRoomMessage(message: RoomMessage, cipher?: RoomCipher): RoomMessage {
+function openRoomMessage(message: RoomMessage, event: Event, cipher?: RoomCipher): RoomMessage {
 	if (!isEncryptedRoomText(message.content)) {
 		return message;
 	}
 	if (!cipher) {
 		return { ...message, undecryptable: true };
 	}
+	// v2 binds the whole envelope; legacy v1 bound the room id only. The
+	// prefix decides which binding to check against — a v2 body never falls
+	// back to the h-only check, or the binding would be worth nothing.
+	const aad = message.content.startsWith(ROOM_SEAL_PREFIX)
+		? eventSealAad(event)
+		: message.h || undefined;
 	try {
-		return { ...message, content: cipher.decrypt(message.content, message.h || undefined) };
+		return { ...message, content: cipher.decrypt(message.content, aad) };
 	} catch {
 		return { ...message, undecryptable: true };
 	}
@@ -350,8 +398,10 @@ export async function staffRoom(
  * Post a coordination/status message (kind 9, `#h` required). The text must
  * never be a task envelope — see {@link assertNotTaskEnvelope}. When the
  * client carries a {@link RoomCipher}, the body is sealed client-side before
- * publish: the relay relays ciphertext and the room id stays as AAD, so the
- * operator learns that something was said, never what.
+ * publish: the relay relays ciphertext and the envelope (room id, kind,
+ * author pubkey, `to`, `status` — {@link roomSealAad}) rides as AAD, so the
+ * operator learns that something was said, never what, and a member cannot
+ * re-post the body under their own authorship or tags.
  */
 export async function postStatus(
 	client: BuzzClient,
@@ -365,10 +415,25 @@ export async function postStatus(
 	if (params.taskId !== undefined) {
 		tags.push(["task", params.taskId]);
 	}
-	if (params.to !== undefined) {
-		tags.push(["to", participantToHex(params.to)]);
+	const toHex = params.to !== undefined ? participantToHex(params.to) : undefined;
+	if (toHex !== undefined) {
+		tags.push(["to", toHex]);
 	}
-	const content = client.roomCipher ? client.roomCipher.encrypt(params.text, params.h) : params.text;
+	let content = params.text;
+	if (client.roomCipher) {
+		// The v2 seal binds the author's pubkey: a client built without one
+		// cannot produce a body any reader can attribute — fail at post time,
+		// never silently weaker.
+		if (!client.pubkey) {
+			throw new Error(
+				"sealed rooms bind the sender's pubkey to every body: build this BuzzClient with `pubkey` (the signer's hex pubkey)",
+			);
+		}
+		content = client.roomCipher.encrypt(
+			params.text,
+			roomSealAad({ h: params.h, kind: ROOM_CHAT_KIND, pubkey: client.pubkey, to: toHex, status: params.status ?? null }),
+		);
+	}
 	const template: EventTemplate = {
 		kind: ROOM_CHAT_KIND,
 		created_at: nowSec(),

@@ -5,8 +5,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { aesRoomCipher, decodeRoomKey, encodeRoomKey, generateRoomKey, ROOM_CIPHER_PREFIX } from "@nostr-agx/buzz";
+import type { Event } from "nostr-tools";
+import { roomSealAad, aesRoomCipher, decodeRoomKey, encodeRoomKey, generateRoomKey, ROOM_SEAL_PREFIX } from "@nostr-agx/buzz";
 import { startMockBuzzRelay, type MockBuzzRelay } from "./mock-buzz-relay.js";
+
+/** The v2 seal's AAD, rebuilt from a stored kind:9 event — what a member
+ * holding the key must present to open the body. */
+function openStored(cipher: ReturnType<typeof aesRoomCipher>, event: Event): string {
+	const tag = (name: string): string | null => event.tags.find((t) => t[0] === name)?.[1] ?? null;
+	return cipher.decrypt(
+		event.content,
+		roomSealAad({ h: tag("h") ?? "", kind: event.kind, pubkey: event.pubkey, to: tag("to"), status: tag("status") }),
+	);
+}
 
 /**
  * The BUILT CLI (`dist/agx.js`) against a mock Buzz relay: the room lifecycle
@@ -268,7 +279,7 @@ describe.skipIf(!existsSync(AGX))("room lifecycle e2e", () => {
 			.filter((e) => e.kind === 9 && e.tags.some((t) => t[0] === "h" && t[1] === roomId));
 		expect(sealed).toHaveLength(2);
 		for (const event of sealed) {
-			expect(event.content.startsWith(ROOM_CIPHER_PREFIX)).toBe(true);
+			expect(event.content.startsWith(ROOM_SEAL_PREFIX)).toBe(true);
 			expect(event.content).not.toContain("auditor approved");
 			expect(event.content).not.toContain("flag's key");
 		}
@@ -277,14 +288,14 @@ describe.skipIf(!existsSync(AGX))("room lifecycle e2e", () => {
 
 		// WHICH key sealed each body — the flag's value must win, not fall back
 		// to the profile's. Each body opens ONLY under the key that sealed it
-		// (AAD binds it to the room's `h`), so this catches a dropped flag even
-		// though both bodies carry the same ciphertext prefix.
-		const first = aesRoomCipher(decodeRoomKey(profileKey)).decrypt(sealed[0]!.content, roomId);
+		// (the seal binds the event envelope as AAD), so this catches a dropped
+		// flag even though both bodies carry the same ciphertext prefix.
+		const first = openStored(aesRoomCipher(decodeRoomKey(profileKey)), sealed[0]!);
 		expect(first).toBe("sealed: the auditor approved invoice 42");
-		const flaggedBody = aesRoomCipher(decodeRoomKey(generatedKey)).decrypt(sealed[1]!.content, roomId);
+		const flaggedBody = openStored(aesRoomCipher(decodeRoomKey(generatedKey)), sealed[1]!);
 		expect(flaggedBody).toBe("sealed under the flag's key instead");
 		// …and the profile's key does NOT open the flagged body.
-		expect(() => aesRoomCipher(decodeRoomKey(profileKey)).decrypt(sealed[1]!.content, roomId)).toThrow();
+		expect(() => openStored(aesRoomCipher(decodeRoomKey(profileKey)), sealed[1]!)).toThrow();
 	}, 30_000);
 
 	it("room post --room-key seals with the TYPED key even with no env and no profile key", async () => {
@@ -308,10 +319,10 @@ describe.skipIf(!existsSync(AGX))("room lifecycle e2e", () => {
 		expect(stored).toHaveLength(1);
 		const body = stored[0]!.content;
 		// Sealed at all …
-		expect(body.startsWith(ROOM_CIPHER_PREFIX)).toBe(true);
+		expect(body.startsWith(ROOM_SEAL_PREFIX)).toBe(true);
 		expect(body).not.toContain("typed key only");
 		// …and under the TYPED key specifically.
-		expect(aesRoomCipher(decodeRoomKey(key)).decrypt(body, roomId)).toBe("typed key only");
+		expect(openStored(aesRoomCipher(decodeRoomKey(key)), stored[0]!)).toBe("typed key only");
 	}, 30_000);
 
 	it("room attest: the owner's attestation rides the NIP-42 AUTH event", async () => {

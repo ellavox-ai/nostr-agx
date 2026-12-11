@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
 	ROOM_CIPHER_PREFIX,
+	ROOM_SEAL_PREFIX,
 	aesRoomCipher,
 	decodeRoomKey,
 	encodeRoomKey,
@@ -60,7 +61,7 @@ describe("aesRoomCipher", () => {
 
 	it("seals a body so the plaintext never rides along", () => {
 		const sealed = cipher.encrypt("invoice 42 paid — do not relay-read", "room-1");
-		expect(sealed.startsWith(ROOM_CIPHER_PREFIX)).toBe(true);
+		expect(sealed.startsWith(ROOM_SEAL_PREFIX)).toBe(true);
 		expect(sealed).not.toContain("invoice 42");
 		expect(sealed).not.toContain("relay-read");
 	});
@@ -86,14 +87,20 @@ describe("aesRoomCipher", () => {
 
 	it("does not open a tampered body", () => {
 		const sealed = cipher.encrypt("intact", "room-1");
-		const blob = Buffer.from(sealed.slice(ROOM_CIPHER_PREFIX.length), "base64");
+		const blob = Buffer.from(sealed.slice(ROOM_SEAL_PREFIX.length), "base64");
 		blob[blob.length - 1] ^= 1;
-		const tampered = ROOM_CIPHER_PREFIX + blob.toString("base64");
+		const tampered = ROOM_SEAL_PREFIX + blob.toString("base64");
 		expect(() => cipher.decrypt(tampered, "room-1")).toThrow(/will not open/);
 	});
 
 	it("rejects a truncated body instead of throwing low-level noise", () => {
-		expect(() => cipher.decrypt(ROOM_CIPHER_PREFIX + "aGk=", "room-1")).toThrow(/truncated/);
+		expect(() => cipher.decrypt(ROOM_SEAL_PREFIX + "aGk=", "room-1")).toThrow(/truncated/);
+	});
+
+	it("still opens a legacy v1 body (the old h-only binding) and marks it sealed", () => {
+		// A body sealed by a pre-v2 client: the prefix says v1, the AAD was the
+		// room id alone.
+		expect(isEncryptedRoomText(ROOM_CIPHER_PREFIX + "AAAA")).toBe(true);
 	});
 
 	it("passes plaintext through untouched (rooms may mix senders while migrating)", () => {

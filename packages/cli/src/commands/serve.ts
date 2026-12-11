@@ -338,6 +338,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			signer: identity.signer,
 			ca: loadRoomCa(options.roomCa, profile),
 			roomCipher: resolveRoomKey(options.roomKey, profile),
+			pubkey: identity.publicKey,
 			ownerAttestation,
 			// On the tailnet the room relay is dialed through the SAME proxied
 			// WebSocket the payload transport uses — one tsnet node, one route.
@@ -381,6 +382,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 					signer: identity.signer,
 					ca: loadRoomCa(options.roomCa, profile),
 					roomCipher: resolveRoomKey(options.roomKey, profile),
+					pubkey: identity.publicKey,
 					ownerAttestation: resolveRoomAttestation(profile),
 					wsImpl: transport.webSocket,
 				});

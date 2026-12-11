@@ -20,6 +20,7 @@ export {
 	isEncryptedRoomText,
 	ROOM_CIPHER_PREFIX,
 	ROOM_KEY_BYTES,
+	ROOM_SEAL_PREFIX,
 	type RoomCipher,
 } from "./cipher.js";
 export {
@@ -58,5 +59,6 @@ export {
 	staffRoom,
 	subscribeRoom,
 	toRoomMessage,
+	roomSealAad,
 } from "./room.js";
 export { publishProfile, type PublishProfileParams } from "./profile.js";

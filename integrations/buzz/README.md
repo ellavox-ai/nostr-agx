@@ -48,7 +48,7 @@ const client = new BuzzClient({
   move it as 64 hex characters (or 32 bytes of base64) — what
   `agx room keygen` prints.
 - Sealed bodies carry a versioned, self-describing prefix
-  (`agx-enc:v1:…`). A body **without** the prefix passes through untouched, so
+  (`agx-enc:v2:…`; older `v1` bodies still open). A body **without** the prefix passes through untouched, so
   a room can migrate to encryption without locking anyone out mid-conversation.
 - Inbound bodies that will not open — no cipher configured, a key that does
   not match — are delivered as received with `undecryptable: true` set on the

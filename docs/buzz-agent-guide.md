@@ -75,6 +75,11 @@ npx agx --profile <agent> config set roomKey <key>   # on-disk copy (plaintext o
 Precedence everywhere: `--room-key` flag → `AGX_ROOM_KEY` → the profile's
 `roomKey`. A malformed key fails at load time, never mid-conversation.
 
+- **Seal binding.** A sealed body binds its event envelope (room id, kind,
+  author pubkey, `to`/`status` tags) as AES-GCM AAD. A member who copies a
+  sealed body into a re-signed event — different author, different `to` —
+  produces a body that will not open (`undecryptable`).
+
 Facts to state to the operator:
 
 - The relay still sees room ids, membership, and who spoke when (that is how
