@@ -1884,6 +1884,11 @@ export class AgxClient {
 		this.runningTasks.add(completion);
 
 		let holdingSlot = false;
+		/** Set once the run is over: a wait it left behind takes no slot. */
+		let finished = false;
+		/** The queued re-acquire. A task holds at most one slot, so it queues once
+		 * and one grant resumes every wait that needs the slot. */
+		let reacquire: Promise<void> | undefined;
 		const releaseSlot = () => {
 			if (!holdingSlot) return;
 			holdingSlot = false;
@@ -1901,21 +1906,26 @@ export class AgxClient {
 					new Error("AGX client stopped while waiting for a task slot"),
 				);
 			}
-			if (holdingSlot) return Promise.resolve();
+			if (holdingSlot || finished) return Promise.resolve();
 			if (this.activeTaskCount < this.maxConcurrentTasks) {
 				holdingSlot = true;
 				this.activeTaskCount += 1;
 				return Promise.resolve();
 			}
-			return new Promise<void>((resolve, reject) => {
+			reacquire ??= new Promise<void>((resolve, reject) => {
 				if (this.queuedTaskRuns.length >= MAX_QUEUED_TASK_RUNS) {
 					reject(new AgxTaskQueueFull("AGX task queue is full"));
 					return;
 				}
 				this.queuedTaskRuns.push({
 					start: () => {
-						holdingSlot = true;
-						this.activeTaskCount += 1;
+						if (finished) {
+							// The run ended while this waited: pass the turn on.
+							this.queuedTaskRuns.shift()?.start();
+						} else {
+							holdingSlot = true;
+							this.activeTaskCount += 1;
+						}
 						resolve();
 					},
 					// Same rule as the check above: a stop that breaks this wait
@@ -1925,7 +1935,10 @@ export class AgxClient {
 							new Error("AGX client stopped while waiting for a task slot"),
 						),
 				});
+			}).finally(() => {
+				reacquire = undefined;
 			});
+			return reacquire;
 		};
 		const start = () => {
 			resolveStarted(true);
@@ -1942,6 +1955,7 @@ export class AgxClient {
 					}),
 				)
 				.finally(() => {
+					finished = true;
 					releaseSlot();
 					this.runningTasks.delete(completion);
 					resolveCompletion();
