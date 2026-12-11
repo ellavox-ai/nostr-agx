@@ -65,6 +65,14 @@ export interface LocalSpawnProviderOptions {
 	roomRelayCa?: string;
 	/** Emission filter for the sub-agent's room reporting. */
 	roomEvents?: "all" | "log" | "status";
+	/** The room key TEXT (resolved by whatever precedence the parent used —
+	 * flag, AGX_ROOM_KEY or profile.roomKey), written into the spawned
+	 * profile's config. Without it the child posts its lifecycle and activity
+	 * lines into a sealed room UNSEALED: it inherits the key only when the
+	 * parent's key rode `AGX_ROOM_KEY` in the environment. The copy lives on
+	 * disk only as long as the profile does — task-lifetime profiles are
+	 * deleted with the agent. */
+	roomKey?: string;
 	/** Staff the new agent into the spawner's room(s) and return the room ids
 	 * it should attach to. Best-effort by contract: a failed staffing (the
 	 * spawner may not be a room admin) must not fail the spawn — the agent
@@ -211,6 +219,16 @@ export class LocalSpawnProvider implements SpawnProvider {
 				}
 				if (this.options.roomEvents) {
 					agx(["config", "set", "roomEvents", this.options.roomEvents]);
+				}
+				// The parent's room key, so the child READS and SEALS under the
+				// same key. Written in-process (updateProfile), never via argv —
+				// an `agx config set roomKey <key>` child would put the key in
+				// `ps` for its lifetime — and regardless of whether the key came
+				// to the parent by environment, flag or profile. The copy lives
+				// on disk only as long as the profile does: task-lifetime
+				// profiles are deleted with the agent.
+				if (this.options.roomKey) {
+					updateProfile(name, { roomKey: this.options.roomKey });
 				}
 			}
 

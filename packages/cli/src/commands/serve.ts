@@ -33,7 +33,7 @@ import {
 	type ActivitySink,
 	type HandlerActivityContext,
 } from "../lib/activity.js";
-import { loadRoomCa, resolveRoomAttestation, resolveRoomEvents, resolveRoomKey, resolveRoomRelayUrl } from "../lib/room-relay.js";
+import { loadRoomCa, resolveRoomAttestation, resolveRoomEvents, resolveRoomKey, resolveRoomKeyText, resolveRoomRelayUrl } from "../lib/room-relay.js";
 import {
 	capabilitiesToServe,
 	noTasksConflicts,
@@ -652,6 +652,12 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			handler: options.spawnHandler,
 			roomRelay: profile.roomRelay ?? undefined,
 			roomRelayCa: profile.roomRelayCa ?? undefined,
+			// The room key TEXT (whatever precedence resolved it — flag, env or
+			// profile) written into the spawned profile's config. Without this a
+			// sub-agent posts its lifecycle lines UNSEALED whenever the parent's
+			// key came from --room-key or the profile: it inherits the key only
+			// when AGX_ROOM_KEY rode the environment.
+			roomKey: resolveRoomKeyText(options.roomKey, profile),
 			tailscale: profile.tailscale,
 			roomEvents: resolveRoomEvents(options.roomEvents, profile),
 			// The sub-agent JOINS the room(s) live: staffed by this serve (it

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { effectiveProfile } from "./config.js";
-import { resolveRoomKey } from "./room-relay.js";
+import { resolveRoomKey, resolveRoomKeyText } from "./room-relay.js";
 
 /**
  * The client-side room key's resolution order — `--room-key`, then
@@ -15,6 +15,23 @@ type Profile = ReturnType<typeof effectiveProfile>;
 
 afterEach(() => {
 	delete process.env.AGX_ROOM_KEY;
+});
+
+describe("resolveRoomKeyText", () => {
+	it("resolves the same precedence as resolveRoomKey, as the raw text the spawn provider writes onto the child profile", () => {
+		const profileKey = "44".repeat(32);
+		// Flag wins.
+		process.env.AGX_ROOM_KEY = "55".repeat(32);
+		expect(resolveRoomKeyText("66".repeat(32), { roomKey: profileKey } as Profile)).toBe("66".repeat(32));
+		// Then the env.
+		expect(resolveRoomKeyText(undefined, { roomKey: profileKey } as Profile)).toBe("55".repeat(32));
+		// Then the profile — the case that previously left a spawned agent
+		// unsealed: no flag, no env, only the stored key.
+		delete process.env.AGX_ROOM_KEY;
+		expect(resolveRoomKeyText(undefined, { roomKey: profileKey } as Profile)).toBe(profileKey);
+		// Nothing set: undefined, and the provider writes nothing.
+		expect(resolveRoomKeyText(undefined, { roomKey: null } as Profile)).toBeUndefined();
+	});
 });
 
 describe("resolveRoomKey", () => {

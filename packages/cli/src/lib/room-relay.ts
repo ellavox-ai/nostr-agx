@@ -71,6 +71,23 @@ export function resolveRoomEvents(flag: string | undefined, profile: Profile): R
 }
 
 /**
+ * The room key TEXT itself (hex/base64), by the same precedence
+ * {@link resolveRoomKey} uses. The spawn provider needs the raw value: it
+ * writes it into the spawned profile's config so a sub-agent sealed into a
+ * room can READ (and seal) under the same key even when the parent's key came
+ * from `--room-key` or the profile — not only when it happened to ride
+ * `AGX_ROOM_KEY` in the environment.
+ */
+export function resolveRoomKeyText(flag: string | undefined, profile: Profile): string | undefined {
+	const value = flag ?? process.env.AGX_ROOM_KEY ?? profile.roomKey;
+	if (value === undefined || value === null || value === "") {
+		return undefined;
+	}
+	rememberSecret(value);
+	return value;
+}
+
+/**
  * The client-side room cipher (BYO key). Precedence: an explicit `--room-key`,
  * the `AGX_ROOM_KEY` environment variable, then the profile's `roomKey` config
  * key. The key is generated OUTSIDE Buzz and shared out-of-band with every
@@ -84,11 +101,10 @@ export function resolveRoomEvents(flag: string | undefined, profile: Profile): R
  * is remembered for redaction before anything else can print it.
  */
 export function resolveRoomKey(flag: string | undefined, profile: Profile): RoomCipher | undefined {
-	const value = flag ?? process.env.AGX_ROOM_KEY ?? profile.roomKey;
-	if (value === undefined || value === null || value === "") {
+	const value = resolveRoomKeyText(flag, profile);
+	if (value === undefined) {
 		return undefined;
 	}
-	rememberSecret(value);
 	try {
 		return aesRoomCipher(decodeRoomKey(value));
 	} catch (error) {

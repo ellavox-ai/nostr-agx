@@ -75,6 +75,8 @@ npx agx --profile <agent> config set roomKey <key>   # on-disk copy (plaintext o
 Precedence everywhere: `--room-key` flag → `AGX_ROOM_KEY` → the profile's
 `roomKey`. A malformed key fails at load time, never mid-conversation.
 
+Two hardening behaviors that come with the key:
+
 - **Seal binding.** A sealed body binds its event envelope (room id, kind,
   author pubkey, `to`/`status` tags) as AES-GCM AAD. A member who copies a
   sealed body into a re-signed event — different author, different `to` —
@@ -82,6 +84,10 @@ Precedence everywhere: `--room-key` flag → `AGX_ROOM_KEY` → the profile's
 - **`--room-sealed-only`** (serve, with `--room-key`): plaintext lines from
   members without the key are shown but never run as prompts. Without the
   flag, a keyed serve acts on plaintext but says so in a warning line.
+- **Sealed sub-agents.** `agx serve --spawn-new` writes the resolved room key
+  into every spawned profile's config, so sub-agents seal their lifecycle and
+  activity lines under the same key — whatever way the parent resolved it
+  (not only when it rode `AGX_ROOM_KEY` in the environment).
 
 Facts to state to the operator:
 
@@ -94,7 +100,7 @@ Facts to state to the operator:
   Human visibility goes through an agent that holds the key (step 5).
 
 **Check:** post a line in a test room with the key armed, then read the
-relay's stored event — the body must start with `agx-enc:v1:` and must not
+relay's stored event — the body must start with `agx-enc:v2:` and must not
 contain the plaintext. (`agx room post` prints the eventId; a raw REQ or the
 relay's admin view shows the stored content.)
 
@@ -270,7 +276,7 @@ BuzzClient path above is required when the traffic to audit is the ROOM's
 
 1. ` forwarded count` equals the room's message count from a member REQ
    (`readRoomHistory` in the same script, or `agx room list` + history read).
-2. The egress stream contains **no** `agx-enc:v1:` ciphertext (the auditor
+2. The egress stream contains **no** `agx-enc:v2:` ciphertext (the auditor
    holds the key — bodies arrive plain) and **no** room key material.
 3. The relay-side stored events for the room are ciphertext (the auditor's
    reading did not change what the relay holds).

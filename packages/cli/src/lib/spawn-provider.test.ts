@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
@@ -42,16 +42,22 @@ beforeEach(() => {
 afterEach(() => box.restore());
 
 const FAKE_CLI = `
-import { mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 const args = process.argv.slice(2);
 const fail = process.env.FAKE_FAIL ?? "";
 if (fail && args.includes(fail)) {
 	process.exit(1);
 }
+const name = args.includes("--profile") ? args[args.indexOf("--profile") + 1] : "unknown";
+const dir = join(process.env.AGX_HOME ?? ".", "profiles", name);
+// Every invocation's argv, so tests can assert what secrets ride the command
+// line (none must).
+try {
+	mkdirSync(dir, { recursive: true });
+	appendFileSync(join(dir, "argv.log"), JSON.stringify(args) + "\\n");
+} catch {}
 if (args.includes("identity") && args.includes("new")) {
-	const name = args[args.indexOf("--profile") + 1];
-	const dir = join(process.env.AGX_HOME ?? ".", "profiles", name);
 	mkdirSync(dir, { recursive: true });
 	writeFileSync(join(dir, "identity.json"), "{}");
 	process.exit(0);
@@ -174,6 +180,28 @@ describe("spawnProfileName", () => {
 });
 
 describe("LocalSpawnProvider cleanup", () => {
+	it("writes the parent's room key into the spawned profile's config (the child must READ the sealed room)", async () => {
+		// The key arrives however the parent resolved it — a --room-key flag, a
+		// profile setting or AGX_ROOM_KEY. Only the env path would reach the
+		// child by inheritance, so the provider must carry it onto the profile
+		// itself: otherwise a spawned agent posts its lifecycle lines into a
+		// sealed room UNSEALED.
+		const key = "cd".repeat(32);
+		const cli = fakeCli();
+		const provider = makeProvider(cli, { roomKey: key, roomRelay: "ws://127.0.0.1:59998" });
+		const agent = await provider.start({ capability: "invoice.audit" });
+		const profileName = records(provider)[0]!.profile;
+		expect(effectiveProfile(profileName).roomKey).toBe(key);
+		// The key never rides a child's argv (a `ps`-visible secret): the fake
+		// CLI logs every argv it was handed.
+		const argvLog = join(box.home, "profiles", profileName, "argv.log");
+		if (existsSync(argvLog)) {
+			expect(readFileSync(argvLog, "utf8")).not.toContain(key);
+		}
+		await agent.stop();
+		expect(spawnedDirs()).not.toContain(profileName);
+	});
+
 	it("deletes the spawned profile when the agent is stopped (task lifetime)", async () => {
 		const cli = fakeCli();
 		const provider = makeProvider(cli);
