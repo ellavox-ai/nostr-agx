@@ -51,11 +51,15 @@ if (fail && args.includes(fail)) {
 }
 const name = args.includes("--profile") ? args[args.indexOf("--profile") + 1] : "unknown";
 const dir = join(process.env.AGX_HOME ?? ".", "profiles", name);
-// Every invocation's argv, so tests can assert what secrets ride the command
-// line (none must).
+// Every invocation's argv, plus the serve's inherited AGX_ROOM_KEY, so tests
+// can assert what secrets ride the command line (none must) and what reaches
+// the child's environment.
 try {
 	mkdirSync(dir, { recursive: true });
 	appendFileSync(join(dir, "argv.log"), JSON.stringify(args) + "\\n");
+	if (args.includes("serve")) {
+		appendFileSync(join(dir, "argv.log"), "ENV AGX_ROOM_KEY=" + (process.env.AGX_ROOM_KEY ?? "unset") + "\\n");
+	}
 } catch {}
 if (args.includes("identity") && args.includes("new")) {
 	mkdirSync(dir, { recursive: true });
@@ -65,7 +69,8 @@ if (args.includes("identity") && args.includes("new")) {
 if (args.includes("serve")) {
 	process.stdout.write(
 		"LIFELINE=" + (process.env.AGX_SPAWN_LIFELINE ?? "unset") +
-		" EPHEMERAL=" + (process.env.AGX_SPAWN_EPHEMERAL ?? "unset") + "\\n",
+		" EPHEMERAL=" + (process.env.AGX_SPAWN_EPHEMERAL ?? "unset") +
+		" ROOMKEY=" + (process.env.AGX_ROOM_KEY ?? "unset") + "\\n",
 	);
 	if (process.env.FAKE_EXIT_FAST === "1") {
 		process.exit(0);
@@ -180,26 +185,49 @@ describe("spawnProfileName", () => {
 });
 
 describe("LocalSpawnProvider cleanup", () => {
-	it("writes the parent's room key into the spawned profile's config (the child must READ the sealed room)", async () => {
+	it("hands the parent's room key to the child BY ENVIRONMENT, never by file", async () => {
 		// The key arrives however the parent resolved it — a --room-key flag, a
 		// profile setting or AGX_ROOM_KEY. Only the env path would reach the
-		// child by inheritance, so the provider must carry it onto the profile
-		// itself: otherwise a spawned agent posts its lifecycle lines into a
-		// sealed room UNSEALED.
+		// child by inheritance, so the provider must carry it in the child's
+		// environment: otherwise a spawned agent posts its lifecycle lines
+		// into a sealed room UNSEALED. Like the Tailscale credentials, the
+		// secret never lands in the spawned profile, and it never rides a
+		// child's argv (a `ps`-visible secret).
 		const key = "cd".repeat(32);
 		const cli = fakeCli();
 		const provider = makeProvider(cli, { roomKey: key, roomRelay: "ws://127.0.0.1:59998" });
 		const agent = await provider.start({ capability: "invoice.audit" });
 		const profileName = records(provider)[0]!.profile;
-		expect(effectiveProfile(profileName).roomKey).toBe(key);
-		// The key never rides a child's argv (a `ps`-visible secret): the fake
-		// CLI logs every argv it was handed.
-		const argvLog = join(box.home, "profiles", profileName, "argv.log");
-		if (existsSync(argvLog)) {
-			expect(readFileSync(argvLog, "utf8")).not.toContain(key);
-		}
+		// Read BEFORE stop(): a task-lifetime stop deletes the profile with the log.
+		const log = readFileSync(join(box.home, "profiles", profileName, "argv.log"), "utf8");
 		await agent.stop();
+		// The child's serve received it as AGX_ROOM_KEY...
+		expect(log).toContain(`ENV AGX_ROOM_KEY=${key}`);
+		// ...and the spawned profile holds a DURABLE copy too, so a "long"
+		// agent restarted outside its parent stays sealed (env beats it while
+		// the child runs; ephemeral profiles are deleted with the agent).
+		expect(effectiveProfile(profileName).roomKey).toBe(key);
+		// The key never rode a child's argv (the ENV line is environment, not argv).
+		const argvLines = log.split("\n").filter((line) => line.startsWith("["));
+		expect(argvLines.join("\n")).not.toContain(key);
 		expect(spawnedDirs()).not.toContain(profileName);
+	});
+
+	it("mints each spawned agent its own attestation from an owner profile on this host", async () => {
+		// The parent's attestation is signed for the PARENT's key and would not
+		// verify for the child's, so on a relay that admits by membership a
+		// spawned agent needs a fresh attestation of its own.
+		const cli = fakeCli();
+		const provider = makeProvider(cli, { attestOwner: "owner-member", roomRelay: "ws://127.0.0.1:59998" });
+		const agent = await provider.start({ capability: "invoice.audit" });
+		const profileName = records(provider)[0]!.profile;
+		// Read BEFORE stop(): a task-lifetime stop deletes the profile with the log.
+		const log = readFileSync(join(box.home, "profiles", profileName, "argv.log"), "utf8");
+		await agent.stop();
+		// The fake CLI logs every invocation's argv: `room attest --owner` ran
+		// FOR the child's profile, time-bounded.
+		expect(log).toContain('"room","attest","--owner","owner-member"');
+		expect(log).toMatch(/created_at<\d+/);
 	});
 
 	it("deletes the spawned profile when the agent is stopped (task lifetime)", async () => {

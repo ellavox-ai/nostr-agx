@@ -144,6 +144,12 @@ export interface ServeOptions {
 	/** Handler template every spawned sub-agent runs (default: serve's built-in
 	 * stand-in answering the spawned capability). */
 	spawnHandler?: string;
+	/** A profile on this host whose identity is a relay member: every spawned
+	 * sub-agent mints its own bounded NIP-OA attestation from it. The parent's
+	 * attestation is signed for the parent's key and would not verify for the
+	 * child's, so on a relay that admits by membership a spawned child is
+	 * refused until it holds an attestation of its own. */
+	spawnOwner?: string;
 }
 
 /** What a `--handler` module default-exports: capability key → implementation.
@@ -653,11 +659,15 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 			roomRelay: profile.roomRelay ?? undefined,
 			roomRelayCa: profile.roomRelayCa ?? undefined,
 			// The room key TEXT (whatever precedence resolved it — flag, env or
-			// profile) written into the spawned profile's config. Without this a
-			// sub-agent posts its lifecycle lines UNSEALED whenever the parent's
-			// key came from --room-key or the profile: it inherits the key only
-			// when AGX_ROOM_KEY rode the environment.
+			// profile) carried to the child's serve BY ENVIRONMENT (never into
+			// the spawned profile). Without this a sub-agent posts its lifecycle
+			// lines UNSEALED whenever the parent's key came from --room-key or
+			// the profile: it inherits the key only when AGX_ROOM_KEY rode the
+			// environment.
 			roomKey: resolveRoomKeyText(options.roomKey, profile),
+			// Admission on a membership-gated relay: mint each child its own
+			// attestation from an owner profile on this host.
+			attestOwner: options.spawnOwner,
 			tailscale: profile.tailscale,
 			roomEvents: resolveRoomEvents(options.roomEvents, profile),
 			// The sub-agent JOINS the room(s) live: staffed by this serve (it

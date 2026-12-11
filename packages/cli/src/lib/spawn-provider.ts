@@ -66,13 +66,24 @@ export interface LocalSpawnProviderOptions {
 	/** Emission filter for the sub-agent's room reporting. */
 	roomEvents?: "all" | "log" | "status";
 	/** The room key TEXT (resolved by whatever precedence the parent used —
-	 * flag, AGX_ROOM_KEY or profile.roomKey), written into the spawned
-	 * profile's config. Without it the child posts its lifecycle and activity
-	 * lines into a sealed room UNSEALED: it inherits the key only when the
-	 * parent's key rode `AGX_ROOM_KEY` in the environment. The copy lives on
-	 * disk only as long as the profile does — task-lifetime profiles are
-	 * deleted with the agent. */
+	 * flag, AGX_ROOM_KEY or profile.roomKey), delivered to the spawned agent
+	 * BOTH ways: as `AGX_ROOM_KEY` in the child's environment (the primary —
+	 * it wins the resolver's precedence while the child runs, and dies with
+	 * the process, so an ephemeral agent never keeps a key on disk) and as a
+	 * `roomKey` copy in the child profile (the durable fallback — a "long"
+	 * agent restarted outside its parent would otherwise come back unsealed).
+	 * Without it the child posts its lifecycle and activity lines into a
+	 * sealed room UNSEALED: a spawned agent inherits the key only when it
+	 * rides the environment. Like the Tailscale credentials, the env copy is
+	 * never written into the spawned profile's secret store. */
 	roomKey?: string;
+	/** A profile on this host whose identity is a RELAY MEMBER: when set, every
+	 * spawned agent mints its own bounded NIP-OA attestation from it (`agx room
+	 * attest --owner <profile>`), because the parent's attestation is signed
+	 * for the PARENT's key and would not verify for the child's. Without it a
+	 * child on a relay that admits by membership is refused until the operator
+	 * attests it by hand. */
+	attestOwner?: string;
 	/** Staff the new agent into the spawner's room(s) and return the room ids
 	 * it should attach to. Best-effort by contract: a failed staffing (the
 	 * spawner may not be a room admin) must not fail the spawn — the agent
@@ -220,15 +231,27 @@ export class LocalSpawnProvider implements SpawnProvider {
 				if (this.options.roomEvents) {
 					agx(["config", "set", "roomEvents", this.options.roomEvents]);
 				}
-				// The parent's room key, so the child READS and SEALS under the
-				// same key. Written in-process (updateProfile), never via argv —
-				// an `agx config set roomKey <key>` child would put the key in
-				// `ps` for its lifetime — and regardless of whether the key came
-				// to the parent by environment, flag or profile. The copy lives
-				// on disk only as long as the profile does: task-lifetime
-				// profiles are deleted with the agent.
+				// ALSO a profile copy: while the child runs, the env var wins
+				// (the resolver's precedence is flag → AGX_ROOM_KEY → roomKey),
+				// but a "long"-lifetime spawned agent that is ever RESTARTED
+				// outside its parent no longer inherits that environment — the
+				// stored key is what keeps it sealed then. An ephemeral (task)
+				// profile is deleted with the agent, so the copy never outlives
+				// a throwaway key. Written in-process, never via argv (a
+				// `config set` child would put the key in `ps`).
 				if (this.options.roomKey) {
 					updateProfile(name, { roomKey: this.options.roomKey });
+				}
+				// Admission on a relay that gates writes by membership: mint THIS
+				// child its own attestation from an owner profile on this host
+				// (the parent's is signed for the parent's key and would not
+				// verify for the child's). Bounded like every attestation.
+				if (this.options.attestOwner) {
+					agx([
+						"room", "attest",
+						"--owner", this.options.attestOwner,
+						"--conditions", `created_at<${Math.floor(Date.now() / 1000) + 24 * 3600}`,
+					]);
 				}
 			}
 
@@ -259,6 +282,11 @@ export class LocalSpawnProvider implements SpawnProvider {
 						[SPAWN_LIFELINE_ENV]: "1",
 						...(lifetime === "task" ? { [SPAWN_EPHEMERAL_ENV]: "1" } : {}),
 						...spawnEnv,
+						// The room key BY ENVIRONMENT (same discipline as the
+						// Tailscale credentials above): the child's serve resolves
+						// it ahead of any stored key, and a deleted profile can
+						// never keep a copy of the room's key on disk.
+						...(this.options.roomKey ? { AGX_ROOM_KEY: this.options.roomKey } : {}),
 					},
 				},
 			);

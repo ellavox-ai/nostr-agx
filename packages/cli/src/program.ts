@@ -584,6 +584,10 @@ export function buildProgram(): Command {
 			"--spawn-handler <file>",
 			"handler template spawned sub-agents run (default: the built-in stand-in answering the spawned capability)",
 		)
+		.option(
+			"--spawn-owner <profile>",
+			"with --spawn-new: a relay-member profile on this host; every spawned sub-agent mints its own time-bounded NIP-OA attestation from it (the parent's attestation is signed for the parent's key)",
+		)
 		.option("--poll-interval <ms>", "poll interval in milliseconds", "3000")
 		.option(
 			"--no-reply",

@@ -84,10 +84,16 @@ Two hardening behaviors that come with the key:
 - **`--room-sealed-only`** (serve, with `--room-key`): plaintext lines from
   members without the key are shown but never run as prompts. Without the
   flag, a keyed serve acts on plaintext but says so in a warning line.
-- **Sealed sub-agents.** `agx serve --spawn-new` writes the resolved room key
-  into every spawned profile's config, so sub-agents seal their lifecycle and
-  activity lines under the same key — whatever way the parent resolved it
-  (not only when it rode `AGX_ROOM_KEY` in the environment).
+- **Sealed sub-agents.** `agx serve --spawn-new` delivers the resolved room
+  key to every spawned serve both ways: as `AGX_ROOM_KEY` in the child's
+  environment (primary — it wins the resolver's precedence and dies with the
+  process) and as a `roomKey` copy on the spawned profile (durable fallback —
+  a "long" sub-agent restarted outside its parent stays sealed). Sub-agents
+  seal their lifecycle and activity lines under the same key, whatever way
+  the parent resolved it (not only when it rode `AGX_ROOM_KEY` in the
+  environment). Pass `--spawn-owner <memberProfile>` so each spawned child
+  also mints its own time-bounded attestation for a relay that admits by
+  membership.
 
 Facts to state to the operator:
 
