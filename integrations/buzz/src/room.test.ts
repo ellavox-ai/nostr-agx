@@ -2,7 +2,7 @@ import { toNpub } from "@nostr-agx/nostr";
 import { finalizeEvent, getPublicKey, type Event, type EventTemplate } from "nostr-tools";
 import { describe, expect, it, vi } from "vitest";
 import type { BuzzClient, RelayOk } from "./client.js";
-import { aesRoomCipher, decodeRoomKey, encodeRoomKey, generateRoomKey, ROOM_CIPHER_PREFIX, ROOM_SEAL_PREFIX, type RoomCipher } from "./cipher.js";
+import { aesRoomCipher, decodeRoomKey, encodeRoomKey, generateRoomKey, ROOM_SEAL_PREFIX, type RoomCipher } from "./cipher.js";
 import {
 	assertNotTaskEnvelope,
 	createRoom,
@@ -271,18 +271,6 @@ describe("client-side room encryption (BYO key)", () => {
 		const message = toRoomMessage(forged, cipher);
 		expect(message.pubkey).not.toBe(original.pubkey);
 		expect(message.undecryptable).toBe(true);
-	});
-
-	it("a legacy v1 body (h-only AAD) still opens — history written before v2 stays readable", () => {
-		// A v2 round-trip, re-prefixed as v1 (same blob layout, same prefix
-		// length): exactly what a pre-v2 member's body looks like to this
-		// reader. It opens under the h-only binding.
-		const body = cipher.encrypt("pre-v2 status", "room-1");
-		const v1Body = ROOM_CIPHER_PREFIX + body.slice(ROOM_SEAL_PREFIX.length);
-		const event = finalizeEvent({ kind: 9, created_at: 100, tags: [["h", "room-1"]], content: v1Body }, SECRET);
-		const message = toRoomMessage(event, cipher);
-		expect(message.content).toBe("pre-v2 status");
-		expect(message.sealed).toBe(true);
 	});
 
 	it("plaintext bodies pass through even on a ciphered client (mixed rooms work), marked sealed: false", () => {

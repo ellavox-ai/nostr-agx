@@ -2,7 +2,7 @@ import type { AgxLogger } from "@nostr-agx/core";
 import { normalizePubkey } from "@nostr-agx/nostr";
 import { type Event, type EventTemplate } from "nostr-tools";
 import { randomUUID } from "node:crypto";
-import { isEncryptedRoomText, ROOM_CIPHER_PREFIX, ROOM_SEAL_PREFIX, type RoomCipher } from "./cipher.js";
+import { isEncryptedRoomText, type RoomCipher } from "./cipher.js";
 import type { BuzzClient } from "./client.js";
 
 /**
@@ -63,14 +63,14 @@ export interface RoomMessage {
 	/** Addressed recipient (hex pubkey), when tagged — an agent-to-agent line. */
 	to: string | null;
 	createdAt: number;
-	/** The body was sealed (v1 or v2) — whether or not THIS client could open
+	/** The body was sealed — whether or not THIS client could open
 	 * it. Plaintext bodies carry `false`; this lets a keyed receiver tell a
 	 * sealed line from a plaintext one (`undecryptable` covers only the
 	 * "sealed but will not open" case). */
 	sealed?: boolean;
 	/** The body was sealed and this client could not open it — no key is
-	 * configured, a key that does not match, or (v2) an envelope that does not
-	 * match the ciphertext's binding. `content` is the ciphertext as received;
+	 * configured, a key that does not match, or an event envelope that does
+	 * not match the ciphertext's binding. `content` is the ciphertext as received;
 	 * the message is never dropped. */
 	undecryptable?: boolean;
 }
@@ -281,10 +281,10 @@ export function parseMembersReport(message: string): StaffReport {
 }
 
 /** Reduce a kind:9 event to a {@link RoomMessage}, opening a sealed body when
- * a cipher is given. The seal binds the event envelope as AAD (v2 — see
- * {@link roomSealAad}; legacy v1 bodies bound the room's `h` only), so a body
- * moved to another room, re-signed by another key, or re-tagged fails its
- * unseal and arrives `undecryptable` instead of misleading. */
+ * a cipher is given. The seal binds the event envelope as AAD (see
+ * {@link roomSealAad}), so a body moved to another room, re-signed by another
+ * key, or re-tagged fails its unseal and arrives `undecryptable` instead of
+ * misleading. */
 export function toRoomMessage(event: Event, cipher?: RoomCipher): RoomMessage {
 	const tagValue = (name: string): string | null =>
 		event.tags.find((t) => t[0] === name && typeof t[1] === "string")?.[1] ?? null;
@@ -313,12 +313,9 @@ function openRoomMessage(message: RoomMessage, event: Event, cipher?: RoomCipher
 	if (!cipher) {
 		return { ...message, sealed: true, undecryptable: true };
 	}
-	// v2 binds the whole envelope; legacy v1 bound the room id only. The
-	// prefix decides which binding to check against — a v2 body never falls
-	// back to the h-only check, or the binding would be worth nothing.
-	const aad = message.content.startsWith(ROOM_SEAL_PREFIX)
-		? eventSealAad(event)
-		: message.h || undefined;
+	// The seal binds the whole event envelope — never fall back to a looser
+	// binding, or the binding would be worth nothing.
+	const aad = eventSealAad(event);
 	try {
 		return { ...message, sealed: true, content: cipher.decrypt(message.content, aad) };
 	} catch {

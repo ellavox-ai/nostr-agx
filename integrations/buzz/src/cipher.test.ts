@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-	ROOM_CIPHER_PREFIX,
 	ROOM_SEAL_PREFIX,
 	aesRoomCipher,
 	decodeRoomKey,
@@ -97,10 +96,10 @@ describe("aesRoomCipher", () => {
 		expect(() => cipher.decrypt(ROOM_SEAL_PREFIX + "aGk=", "room-1")).toThrow(/truncated/);
 	});
 
-	it("still opens a legacy v1 body (the old h-only binding) and marks it sealed", () => {
-		// A body sealed by a pre-v2 client: the prefix says v1, the AAD was the
-		// room id alone.
-		expect(isEncryptedRoomText(ROOM_CIPHER_PREFIX + "AAAA")).toBe(true);
+	it("an `agx-enc:v1:` body never opens: that seal never shipped, and the only binding is the envelope", () => {
+		// A v1-prefixed body (the abandoned h-only scheme) is not a recognized
+		// seal: it must not fall back to the looser binding.
+		expect(isEncryptedRoomText(ROOM_SEAL_PREFIX.replace(":v2:", ":v1:") + "AAAA")).toBe(false);
 	});
 
 	it("passes plaintext through untouched (rooms may mix senders while migrating)", () => {

@@ -18,7 +18,6 @@ export {
 	encodeRoomKey,
 	generateRoomKey,
 	isEncryptedRoomText,
-	ROOM_CIPHER_PREFIX,
 	ROOM_KEY_BYTES,
 	ROOM_SEAL_PREFIX,
 	type RoomCipher,

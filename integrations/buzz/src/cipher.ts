@@ -24,24 +24,20 @@ import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
  *
  *     agx-enc:v2:<base64(iv ‖ auth-tag ‖ ciphertext)>
  *
- * Version 2 (the current seal) binds the FULL event envelope as GCM
- * additional authenticated data — the room's `h`, the kind, the AUTHOR's
- * pubkey, and the `to`/`status` tags. Version 1 bound the room id only, which
- * stopped a relay from moving a body across rooms but left a room MEMBER free
- * to copy a sealed body into a fresh event signed with their own key — same
- * room, different author, different `to`, any later time — and it would still
- * open. Under v2 that re-signed copy fails its unseal and arrives
- * `undecryptable` instead. v1 bodies (prefix `agx-enc:v1:`) still open under
- * the h-only binding, so history written before the change stays readable.
+ * Version 2 (the only seal) binds the FULL event envelope as GCM additional
+ * authenticated data — the room's `h`, the kind, the AUTHOR's pubkey, and the
+ * `to`/`status` tags. A member who copies a sealed body into a fresh event
+ * signed with their own key — same room, different author, different `to`,
+ * any later time — produces a body that fails its unseal and arrives
+ * `undecryptable` instead. (A first cut bound the room id only; it never
+ * shipped, so there is no migration: an `agx-enc:v1:` body simply will not
+ * open.)
  *
  * Bodies without the prefix are plaintext and pass through untouched, so a
  * room can be migrating to encryption without anyone locking the door
  * mid-conversation.
  */
 
-/** Prefix that marks a v1 (legacy) sealed room body: the AAD is the room's `h`
- * only. New bodies are sealed with {@link ROOM_SEAL_PREFIX}. */
-export const ROOM_CIPHER_PREFIX = "agx-enc:v1:";
 /** Prefix that marks a v2 sealed room body: the AAD binds the event envelope
  * (room id, kind, author pubkey, `to`, `status` — see room.ts). */
 export const ROOM_SEAL_PREFIX = "agx-enc:v2:";
@@ -61,7 +57,7 @@ export interface RoomCipher {
 	/** Seal a body. `aad` binds the ciphertext to a context — the room's `h`. */
 	encrypt(plaintext: string, aad?: string): string;
 	/** Open a body sealed by the matching encryptor. A body WITHOUT the
-	 * {@link ROOM_CIPHER_PREFIX} prefix is returned as-is (plaintext
+	 * {@link ROOM_SEAL_PREFIX} prefix is returned as-is (plaintext
 	 * passthrough); a prefixed body that will not open under this key and
 	 * `aad` throws. */
 	decrypt(payload: string, aad?: string): string;
@@ -109,7 +105,7 @@ export function decodeRoomKey(input: string): Uint8Array {
 /** Whether a body claims to be sealed (prefixed) — whether it can be READ is
  * a question only a cipher can answer. */
 export function isEncryptedRoomText(payload: string): boolean {
-	return payload.startsWith(ROOM_CIPHER_PREFIX) || payload.startsWith(ROOM_SEAL_PREFIX);
+	return payload.startsWith(ROOM_SEAL_PREFIX);
 }
 
 /** The AES-256-GCM {@link RoomCipher} for a 32-byte key. */
@@ -137,7 +133,6 @@ export function aesRoomCipher(key: Uint8Array): RoomCipher {
 			// (base64 noise at best, a secret at worst).
 			const fail = (why: string): Error =>
 				new Error(`the sealed room body will not open: ${why}`);
-			// v1 and v2 prefixes are the same length; slice works for both.
 			const blob = Buffer.from(payload.slice(ROOM_SEAL_PREFIX.length), "base64");
 			if (blob.length < IV_BYTES + TAG_BYTES) {
 				throw fail("truncated");
