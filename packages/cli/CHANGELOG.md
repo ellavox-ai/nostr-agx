@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A relay's NIP-42 AUTH challenge could end the whole Node process using `@nostr-agx/nostr` (`agx send`, `agx inbox`, `agx serve` and other hosts). With nostr-tools 2.25.0 to 2.25.2 it ended when the relay refused our AUTH reply, sent an AUTH frame with no challenge, or had not answered our reply when the connection closed or within about 4 seconds. Later versions printed `automatic auth failed:` with a stack trace in those cases, and up to 2.26.0 a reply signed after the connection closed still ended the process. The `@nostr-agx/n8n-nodes-agx` nodes, built with 2.25.0, carry the same code and are fixed too. The AUTH reply is still signed and sent. A refused or unanswered AUTH reply is no longer printed; a relay that then refuses the event or the subscription is reported as before.
+
 ## 0.9.0
 
 Released with `@nostr-agx/core`, `@nostr-agx/nostr`, `@nostr-agx/tailscale` and `@nostr-agx/buzz` 0.9.0. Buzz rooms can be sealed with a room key the relay never sees, `agx gateway`'s requester keeps its place across restarts, and `agx relay` tells `agx doctor` its version. A minor release rather than a patch, because a relay proxy now refuses a WebSocket class that bypasses it and several commands behave differently: see Changed.
