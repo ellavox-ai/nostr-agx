@@ -19,7 +19,7 @@ import {
 } from "../lib/identity.js";
 import { heading, info, json, kv, ok, say, warn } from "../lib/output.js";
 import { identityPath } from "../lib/paths.js";
-import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
+import { refuseSecretKey, toDisplayNpub, toHexPubkey } from "../lib/peer.js";
 import { signNonceEvent } from "../lib/proof.js";
 import { readStdin } from "../lib/stdin.js";
 
@@ -191,7 +191,18 @@ export function identityDenyCommand(
 ): void {
 	const profileName = resolveProfileName(options.profile);
 	const profile = getProfile(profileName);
-	const remove = new Set(peers.map((p) => toHexPubkey(p, "peer")));
+	// An entry stored by an older agx for an npub of the wrong length is not a valid peer any more, so it
+	// is taken out by exact match on the text stored in config.json (`agx config path` shows where it is;
+	// `identity allow --list` names such an entry by its position and does not show it). Anything else
+	// must be a valid peer.
+	const remove = new Set(
+		peers.map((p) => {
+			// Before the exact match: a secret key is refused here, as everywhere a peer is read, so `deny` never removes one or prints it.
+			refuseSecretKey(p, "peer");
+			const listed = p.trim().toLowerCase();
+			return profile.allow.includes(listed) ? listed : toHexPubkey(p, "peer");
+		}),
+	);
 	updateProfile(profileName, {
 		allow: profile.allow.filter((hex) => !remove.has(hex)),
 	});
