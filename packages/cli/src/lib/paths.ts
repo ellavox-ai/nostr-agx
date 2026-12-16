@@ -3,6 +3,7 @@ import {
 	chmodSync,
 	closeSync,
 	fsyncSync,
+	linkSync,
 	mkdirSync,
 	openSync,
 	renameSync,
@@ -31,6 +32,10 @@ import { configError } from "./errors.js";
  *     credentials.json                    API keys, one per profile, each bound
  *                                         to the one origin it may be sent to
  *     profiles/<name>/identity.json       the secret key
+ *     profiles/<name>/mlkem768.json       ML-KEM-768 secret key: only when hybrid
+ *                                         (nip44+mlkem768) is on (`agx identity hybrid-key`)
+ *     profiles/<name>/hybrid-seen.json    peers seen using hybrid, and when: the
+ *                                         no-downgrade record (hybrid on only)
  *     profiles/<name>/state.json          cursor + listing id
  *     profiles/<name>/seen.json           replay-protection ids
  *     profiles/<name>/pending-login.json  an `agx login` waiting for approval
@@ -80,6 +85,16 @@ export function profileDir(profile: string): string {
 
 export function identityPath(profile: string): string {
 	return join(profileDir(profile), "identity.json");
+}
+
+/** The ML-KEM-768 secret key that turns on hybrid (`nip44+mlkem768`). */
+export function mlKemKeyPath(profile: string): string {
+	return join(profileDir(profile), "mlkem768.json");
+}
+
+/** Which peers were seen using `nip44+mlkem768`, and when. */
+export function hybridSeenPath(profile: string): string {
+	return join(profileDir(profile), "hybrid-seen.json");
 }
 
 export function statePath(profile: string): string {
@@ -141,13 +156,15 @@ export function ensureDir(dir: string): void {
 	}
 }
 
-/** Atomic, private write. Used for every file under `~/.agx`. */
+/** Atomic, private write. Used for every file under `~/.agx`. Returns false
+ * only with `onlyIfAbsent`, when the file was already there and was left alone,
+ * or when `beforeRename` gave the write up. */
 export function writePrivateJson(
 	path: string,
 	value: unknown,
 	options?: PrivateWriteOptions,
-): void {
-	writePrivateText(path, `${JSON.stringify(value, null, 2)}\n`, options);
+): boolean {
+	return writePrivateText(path, `${JSON.stringify(value, null, 2)}\n`, options);
 }
 
 export interface PrivateWriteOptions {
@@ -157,10 +174,27 @@ export interface PrivateWriteOptions {
 	 * with the machine, turns this off.
 	 */
 	sync?: boolean;
+	/**
+	 * Create the file only if no file is there: one that is already there is not
+	 * touched and the write returns false. A rename always replaces, so this
+	 * links the finished temp file to the name instead, which fails when the name
+	 * is taken. For a file that holds the only copy of a key, where "check, then
+	 * write" would let two runs overwrite each other.
+	 */
+	onlyIfAbsent?: boolean;
+	/**
+	 * Asked just before the rename, after the data is on disk. When it returns
+	 * false the write is given up: the temp file is removed, `path` is left as
+	 * it is, and the write returns false. A writer that holds a lock uses this
+	 * to avoid renaming over a newer file after its lock was taken from it.
+	 */
+	beforeRename?: () => boolean;
 }
 
 /**
- * Atomic, private write of text (JSON-lines files use this directly).
+ * Atomic, private write of text (JSON-lines files use this directly). True
+ * when the file was written; false only when `beforeRename` gave the write up
+ * or, with `onlyIfAbsent`, when the file was already there.
  *
  * The temp name is unique per write, so two processes writing the same file
  * (two `agx login` runs finishing together) never share, and tear, one temp
@@ -169,8 +203,8 @@ export interface PrivateWriteOptions {
 export function writePrivateText(
 	path: string,
 	text: string,
-	{ sync = true }: PrivateWriteOptions = {},
-): void {
+	{ sync = true, onlyIfAbsent = false, beforeRename }: PrivateWriteOptions = {},
+): boolean {
 	ensureDir(dirname(path));
 	const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
 	try {
@@ -185,7 +219,26 @@ export function writePrivateText(
 				closeSync(fd);
 			}
 		}
+		if (beforeRename && !beforeRename()) {
+			rmSync(tmp, { force: true });
+			return false;
+		}
+		if (onlyIfAbsent) {
+			try {
+				linkSync(tmp, path);
+				return true;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+					return false;
+				}
+				throw error;
+			} finally {
+				// Linked or not, the temp name is no longer needed.
+				rmSync(tmp, { force: true });
+			}
+		}
 		renameSync(tmp, path);
+		return true;
 	} catch (error) {
 		rmSync(tmp, { force: true });
 		throw error;

@@ -19,6 +19,7 @@ export { verifyEvent } from "nostr-tools";
 
 export * from "./address";
 export * from "./discovery";
+export * from "./encryption";
 export * from "./typed-card";
 export * from "./events";
 // Explicit, not `export *`: giftwrap.ts also holds a test-only miner seam that
@@ -30,11 +31,45 @@ export {
 	MAX_EXPIRATION_SEC,
 	MAX_WRAP_BACKDATE_SEC,
 	type Rumor,
+	type UnwrapFailure,
+	type UnwrapOutcome,
 	type UnwrappedRumor,
 	unwrapRumor,
+	unwrapRumorDetailed,
 	WRAP_TTL_SEC,
 	wrapRumor,
 } from "./giftwrap";
+// NOS-31 hybrid post-quantum seal. Explicit, not `export *`: hybrid.ts also
+// holds test-only KDF seams that must not become public API.
+export {
+	AgxHybridInputError,
+	AgxHybridOpenError,
+	generateMlKemKeyPair,
+	HYBRID_SCHEME,
+	MLKEM768_CIPHERTEXT_BYTES,
+	MLKEM768_PUBLIC_KEY_BYTES,
+	MLKEM768_SECRET_KEY_BYTES,
+	isValidMlKem768PublicKey,
+	MLKEM_KEY_TAG,
+	mlKemPublicKeyFromSecretKey,
+	mlKemPublicKeyToBase64,
+	parseMlKemPublicKeyBase64,
+} from "./hybrid";
+export {
+	createMemoryHybridSeenStore,
+	dropOldestKeys,
+	forgetInTiers,
+	HYBRID_INBOUND_SEEN_MAX,
+	HYBRID_SEEN_MAX_ANSWERED_PEERS,
+	HYBRID_SEEN_MAX_KEYS,
+	HYBRID_SEEN_MAX_PEERS,
+	type HybridSeenStore,
+	type LearnedKey,
+	recordInTiers,
+	type SightingTiers,
+	sightingInTiers,
+	isSightingTime,
+} from "./hybrid-seen";
 export * from "./ids";
 export * from "./keys";
 export * from "./kinds";
