@@ -7,14 +7,15 @@ import {
 } from "@nostr-agx/core";
 import { type Event, type Filter, getEventHash, verifyEvent } from "nostr-tools";
 import { Relay, Subscription } from "nostr-tools/relay";
+import { HYBRID_ENCRYPTION } from "./encryption";
 import { GIFT_WRAP_KIND } from "./kinds";
 import { isSignerUnavailable, type AgxSigner } from "./signer";
 import { isIgnorableReceiptRumor, openMessageRumor, openReceiptRumor } from "./events";
 import {
 	eventExpiration,
 	MAX_WRAP_BACKDATE_SEC,
-	unwrapRumor,
 	type UnwrappedRumor,
+	unwrapRumorDetailed,
 } from "./giftwrap";
 import type { WebSocketImpl } from "./ws";
 
@@ -364,6 +365,7 @@ export async function fetchByAuthor(params: {
 	limit?: number;
 	signer?: AgxSigner;
 	ws?: WebSocketImpl;
+	wsForRelay?: RelayWebSocketSelector;
 }): Promise<Event[]> {
 	return (await fetchByAuthorWithStatus(params)).events;
 }
@@ -381,6 +383,9 @@ export async function fetchByAuthorWithStatus(params: {
 	limit?: number;
 	signer?: AgxSigner;
 	ws?: WebSocketImpl;
+	/** Picks the socket per relay, as for {@link publishToRelays}: a peer's own
+	 * relays are dialled on a pinned-DNS socket when a relay proxy is in use. */
+	wsForRelay?: RelayWebSocketSelector;
 }): Promise<FetchByAuthorResult> {
 	const byId = new Map<string, Event>();
 	let answered = 0;
@@ -416,6 +421,7 @@ export async function fetchByAuthorWithStatus(params: {
 				},
 				params.signer,
 				params.ws,
+				params.wsForRelay,
 			),
 		),
 	);
@@ -923,6 +929,17 @@ export async function listenEvents(
 	params: { pubkey: string } & AgxTransportListenerOptions & {
 		logger?: AgxLogger;
 		ws?: WebSocketImpl;
+		/** This agent's ML-KEM-768 keys, to open `nip44+mlkem768` seals. */
+		mlKemSecretKeys?: readonly Uint8Array[];
+		/** Told the sender, the rumor's `created_at` and the sender's ML-KEM key
+		 * from the rumor (see `UnwrappedRumor.senderMlKemPublicKey`) of every
+		 * hybrid seal opened here, so the host can record that the sender uses
+		 * hybrid and how to answer it. */
+		onHybridOpened?: (
+			from: string,
+			rumorCreatedAt: number,
+			senderMlKemPublicKey: Uint8Array | null | undefined,
+		) => void;
 		/**
 		 * Every gift-wrap rumor that opened for us and did NOT route as a
 		 * message or receipt. Transport-agnostic: the binding knows nothing
@@ -1024,9 +1041,13 @@ export async function listenEvents(
 							await params.onDiscarded?.([event.id]);
 							return;
 						}
-						let unwrapped: UnwrappedRumor | null;
+						let outcome: Awaited<ReturnType<typeof unwrapRumorDetailed>>;
 						try {
-							unwrapped = await unwrapRumor({ signer, event });
+							outcome = await unwrapRumorDetailed({
+								signer,
+								event,
+								mlKemSecretKeys: params.mlKemSecretKeys,
+							});
 						} catch (err) {
 							if (!isSignerUnavailable(err)) {
 								log.warn?.("AGX: could not open live gift wrap", {
@@ -1044,9 +1065,25 @@ export async function listenEvents(
 							);
 							return;
 						}
-						if (!unwrapped) {
+						if (!outcome.ok) {
+							// As in poll: discarded either way, but a hybrid seal we
+							// hold no ML-KEM key for is reported apart from junk.
+							if (outcome.reason === "unsupported_scheme") {
+								log.warn?.(
+									"AGX: skipped a live gift wrap sealed with an AGX hybrid scheme: this agent holds no ML-KEM key, so it cannot open it",
+									{ relay: url },
+								);
+							}
 							await params.onDiscarded?.([event.id]);
 							return;
+						}
+						const unwrapped = outcome.unwrapped;
+						if (unwrapped.scheme === HYBRID_ENCRYPTION) {
+							params.onHybridOpened?.(
+								unwrapped.from,
+								unwrapped.rumor.created_at,
+								unwrapped.senderMlKemPublicKey,
+							);
 						}
 
 						// A receipt with a status a newer peer added: ignored, by the spec,

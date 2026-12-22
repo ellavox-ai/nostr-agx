@@ -3,6 +3,7 @@ import { NostrTransport } from "@nostr-agx/nostr";
 import WebSocket, { type ClientOptions } from "ws";
 import type { Profile } from "./config.js";
 import { configError } from "./errors.js";
+import { fileHybridSeenStore } from "./hybrid-seen-file.js";
 import type { Identity } from "./identity.js";
 import { tailscaleRelayProxyForProfile } from "./tailscale/index.js";
 
@@ -68,12 +69,34 @@ export function createTransport(
 		profile,
 		options,
 	);
+	// The no-downgrade record is per profile: with hybrid on, the caller must
+	// say which one, rather than share the default profile's record. A record
+	// that cannot be read fails here, before anything starts.
+	let seenStore: ReturnType<typeof fileHybridSeenStore> | undefined;
+	if (identity.mlKemSecretKey) {
+		if (options.profileName === undefined) {
+			throw new Error("createTransport needs options.profileName when the profile has an ML-KEM key");
+		}
+		seenStore = fileHybridSeenStore(options.profileName);
+		seenStore.check();
+	}
 	return NostrTransport.create({
 		signer: identity.signer,
 		relays: profile.relays,
 		ws: withHandshakeTimeout(HANDSHAKE_TIMEOUT_MS),
 		logger,
 		relayProxy,
+		// Hybrid (nip44+mlkem768) is on exactly when the profile holds a key. The
+		// no-downgrade record lives in the profile, so it outlasts this process.
+		...(identity.mlKemSecretKey && seenStore
+			? {
+					mlKem: {
+						secretKey: identity.mlKemSecretKey,
+						retiredSecretKeys: identity.mlKemRetiredSecretKeys ?? [],
+						seenStore,
+					},
+				}
+			: {}),
 	});
 }
 
