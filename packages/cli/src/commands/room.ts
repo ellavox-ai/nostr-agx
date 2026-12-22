@@ -4,6 +4,8 @@ import {
 	decodeRoomKey,
 	encodeRoomKey,
 	generateRoomKey,
+	isEncryptionRefusal,
+	type KeyShareRefusal,
 	mintOwnerAttestation,
 	postStatus,
 	receiveKeyShare,
@@ -462,6 +464,13 @@ export async function ensureTaskRoom(options: {
 	}
 }
 
+/** The command that re-shares a room's key to members refused for encryption,
+ * once their cards can be read. Fixed text plus the room id and npubs. */
+function reshareHint(room: string, refused: KeyShareRefusal[]): string {
+	const npubs = refused.map((r) => (r.pubkey ? toDisplayNpub(r.pubkey) : r.recipient));
+	return `Re-share once their card is reachable: agx room share ${room} ${npubs.join(" ")}`;
+}
+
 function okLine(message: string): void {
 	say(`✓ ${message}`);
 }
@@ -485,9 +494,11 @@ export interface RoomShareOptions {
 /**
  * Deliver a room's key to named members over the encrypted 1:1 transport
  * (NIP-59 gift wrap: kind 1059 around a kind 3838 rumor). The Buzz relay
- * never sees the key; neither does any other relay — the key is NIP-44
- * encrypted to each member's pubkey inside the seal, and the wrap is signed
- * by a one-time key.
+ * never sees the key; neither does any other relay — the key is encrypted to
+ * each member inside the seal with the scheme a message to that member would
+ * get (`nip44`, or `nip44+mlkem768` with hybrid on), and the wrap is signed
+ * by a one-time key. A member a message would be refused to is refused here
+ * too, by name, and the others still get theirs.
  *
  * Only the room's recorded members receive it: a recipient not on the member
  * list is refused loudly, with the reason named and no key mentioned. The key
@@ -522,11 +533,14 @@ export async function roomShareCommand(
 			recipients: recipients.map((r) => toHexPubkey(r, "recipient")),
 			allowlist,
 			publish: (wrap, recipientPubkey) => transport.publishGiftWrap(recipientPubkey, wrap),
+			// The scheme a message to that member would get (hybrid included), or
+			// the same refusal: the member is then listed under `refused`.
+			wrap: (rumor, recipientPubkey, nowSec) => transport.wrapRumorFor(recipientPubkey, rumor, nowSec),
 		});
 		emitStdoutJson({
 			room: record.channelId,
 			delivered: result.delivered.map((d) => ({ to: toDisplayNpub(d.pubkey), wrapId: d.wrapId })),
-			refused: result.refused.map((r) => ({ to: r.pubkey ? toDisplayNpub(r.pubkey) : r.recipient, reason: r.reason })),
+			refused: result.refused.map((r) => ({ to: r.pubkey ? toDisplayNpub(r.pubkey) : r.recipient, reason: r.reason, code: r.code })),
 		});
 		for (const d of result.delivered) {
 			okLine(`key delivered to ${toDisplayNpub(d.pubkey)}  ${d.wrapId.slice(0, 16)} (gift-wrapped 1:1; no relay can read it)`);
@@ -535,9 +549,22 @@ export async function roomShareCommand(
 			warn(`not sent to ${r.pubkey ? toDisplayNpub(r.pubkey) : r.recipient}: ${r.reason}`);
 		}
 		if (result.delivered.length === 0) {
+			const encryption = result.refused.filter(isEncryptionRefusal);
+			if (encryption.length === 0) {
+				throw new AgxCliError("No member received the key.", {
+					exitCode: EXIT.usage,
+					remediation: "Add the members to the room first: agx room staff <roomId> <npub...>",
+				});
+			}
+			// Every member refused for encryption: like `agx send` refused by the
+			// recipient's card (exit 6). Mixed reasons: a usage error, in words
+			// that fit both.
+			const allEncryption = encryption.length === result.refused.length;
 			throw new AgxCliError("No member received the key.", {
-				exitCode: EXIT.usage,
-				remediation: "Add the members to the room first: agx room staff <roomId> <npub...>",
+				exitCode: allEncryption ? EXIT.remote : EXIT.usage,
+				remediation: allEncryption
+					? `Every member named was refused for encryption: their Agent Card could not be read, lists no scheme this agx can send, or no longer shows nip44+mlkem768 after this profile saw them use it.\n  ${reshareHint(record.channelId, encryption)}`
+					: `Each member was refused for the reason shown. Add a member who is not on the room's list with: agx room staff ${record.channelId} <npub...>\n  ${reshareHint(record.channelId, encryption)}`,
 			});
 		}
 	} finally {
@@ -612,6 +639,7 @@ export async function roomRotateCommand(
 		);
 	}
 	const recipients: string[] = recipientsArg.map((r) => toHexPubkey(r, "recipient"));
+	let refused: KeyShareRefusal[] = [];
 	try {
 		rememberSecret(newKey);
 		// Retire the outgoing key for decryption, arm the new one for sealing —
@@ -633,6 +661,7 @@ export async function roomRotateCommand(
 				recipients,
 				allowlist: [...new Set([record.requester, ...record.participants])],
 				publish: (wrap, recipientPubkey) => transport.publishGiftWrap(recipientPubkey, wrap),
+				wrap: (rumor, recipientPubkey, nowSec) => transport.wrapRumorFor(recipientPubkey, rumor, nowSec),
 			});
 			for (const d of result.delivered) {
 				okLine(`new key delivered to ${toDisplayNpub(d.pubkey)}  ${d.wrapId.slice(0, 16)}`);
@@ -644,13 +673,28 @@ export async function roomRotateCommand(
 				room: record.channelId,
 				rotated: true,
 				delivered: result.delivered.map((d) => toDisplayNpub(d.pubkey)),
-				refused: result.refused.map((r) => ({ to: r.pubkey ? toDisplayNpub(r.pubkey) : r.recipient, reason: r.reason })),
+				refused: result.refused.map((r) => ({ to: r.pubkey ? toDisplayNpub(r.pubkey) : r.recipient, reason: r.reason, code: r.code })),
 			});
+			refused = result.refused;
 		} finally {
 			await transport.stop().catch(() => undefined);
 		}
 		okLine("room key rotated — new bodies seal under the new key; old bodies stay readable under the retired one");
 		info("The removed member still reads everything sealed before their removal — that cannot be un-seen. Nothing sealed after it.");
+		// The rotation stands (the new key is armed), but a member refused for
+		// encryption does not have it: say so in the exit code, and how to
+		// re-share. Refusals of other kinds alone exit 0, as before.
+		const encryption = refused.filter(isEncryptionRefusal);
+		if (encryption.length > 0) {
+			const allEncryption = encryption.length === refused.length;
+			throw new AgxCliError(
+				`The room key was rotated, but ${encryption.length === 1 ? "1 member was" : `${encryption.length} members were`} refused for encryption and did not get the new key.`,
+				{
+					exitCode: allEncryption ? EXIT.remote : EXIT.usage,
+					remediation: reshareHint(record.channelId, encryption),
+				},
+			);
+		}
 	} finally {
 		// The new key never prints; remember it for redaction either way.
 	}
@@ -756,9 +800,21 @@ export async function roomReceiveCommand(options: RoomReceiveOptions): Promise<v
 		const seen = newSeenStore(profileName);
 		const imported: { from: string; room: string }[] = [];
 		const refused: { from: string; reason: string }[] = [];
+		// Hybrid seals this profile holds no ML-KEM key for: not opened, not
+		// recorded as seen (they open once a key is back), only counted.
+		let unsupportedScheme = 0;
+		// Opened like a polled wrap: with the profile's ML-KEM keys, and a hybrid
+		// seal that opens counts as a sighting of its sender.
+		const unwrap = async (event: (typeof events)[number]) => {
+			const outcome = await transport.openGiftWrap(event);
+			if (!outcome.ok && outcome.reason === "unsupported_scheme") {
+				unsupportedScheme += 1;
+			}
+			return outcome.ok ? outcome.unwrapped : null;
+		};
 		for (const event of events) {
 			// One throwaway decrypt per wrap; a non-share wrap is simply not ours.
-			const result = await receiveKeyShare({ signer: identity.signer, event, allowlist });
+			const result = await receiveKeyShare({ signer: identity.signer, event, allowlist, unwrap });
 			if (result === null) {
 				continue;
 			}
@@ -782,6 +838,7 @@ export async function roomReceiveCommand(options: RoomReceiveOptions): Promise<v
 			scanned: events.length,
 			imported: imported.map((i) => i.room),
 			refused,
+			...(unsupportedScheme > 0 ? { unsupportedScheme } : {}),
 		});
 		for (const i of imported) {
 			okLine(`key imported for room ${i.room} (from ${i.from}) — the room's bodies seal/open with it from now on`);
@@ -789,7 +846,14 @@ export async function roomReceiveCommand(options: RoomReceiveOptions): Promise<v
 		for (const r of refused) {
 			warn(`dropped a key share from ${r.from}: ${r.reason}`);
 		}
-		if (imported.length === 0 && refused.length === 0) {
+		if (unsupportedScheme > 0) {
+			warn(
+				unsupportedScheme === 1
+					? "1 gift wrap is sealed with nip44+mlkem768 and this profile holds no ML-KEM key, so it was not opened (it may be a key share)"
+					: `${unsupportedScheme} gift wraps are sealed with nip44+mlkem768 and this profile holds no ML-KEM key, so they were not opened (they may be key shares)`,
+			);
+		}
+		if (imported.length === 0 && refused.length === 0 && unsupportedScheme === 0) {
 			info(`no key shares in the window (scanned ${events.length} gift wraps over ${Math.round(waitMs / 1000)}s of history)`);
 		}
 	} finally {

@@ -38,7 +38,7 @@ messaging is out of scope.
 | Kind    | Name        | Notes |
 |---------|-------------|-------|
 | `1059`  | Gift wrap    | NIP-59; the **only** kind messages and receipts travel as. Signed by a one-time key; `p` = recipient, `expiration` (NIP-40), `nonce` (NIP-13) |
-| `13`    | Seal         | NIP-59; the rumor, NIP-44-encrypted to the recipient and signed by the real sender. Never published on its own |
+| `13`    | Seal         | NIP-59; the rumor, NIP-44-encrypted to the recipient and signed by the real sender (with `nip44+mlkem768`: the hybrid payload instead, see below). Never published on its own |
 | `3838`  | Message/Task | **rumor kind** (unsigned, inside a seal): payload JSON in plaintext `content`; `p` = recipient; `content-type` tag. MUST NOT be published bare |
 | `3839`  | Receipt      | **rumor kind**: delivery ack; `p` = recipient, `e` = the acknowledged message's rumor id. MUST NOT be published bare |
 | `11337` | Agent Card   | replaceable; **unencrypted**, signed by the agent's key; capabilities/relays/nip05 |
@@ -71,9 +71,9 @@ because it is what makes the wrap pollable by `#p`.
 ## Encryption negotiation (normative)
 
 An Agent Card MAY carry `encryption`: a JSON array of the encryption schemes its agent can receive,
-each a short plain string. `nip44` is the only scheme this version defines; it is the envelope
-described above. A reader treats each entry as an opaque identifier and compares it exactly
-(case-sensitive).
+each a short plain string. This version defines `nip44`, the envelope described above, and
+`nip44+mlkem768`, the hybrid post-quantum seal ("Hybrid post-quantum seal" below). A reader treats
+each entry as an opaque identifier and compares it exactly (case-sensitive).
 
 A sender chooses the scheme for a message from two lists: the peer's, read from its Agent Card, and
 its own, ordered from strongest to weakest.
@@ -99,15 +99,36 @@ its own, ordered from strongest to weakest.
   same identity and relays), so a change to a peer's list can take up to that long to be noticed.
   A lookup in which no relay answered says nothing about the peer: it reads as legacy for that send
   and **SHOULD NOT** be cached, so the next send asks again. An answer from at least one relay is
-  cached, whether it found a card or found there is none, except a card with no scheme in common:
-  that one **SHOULD NOT** be cached, so a peer that starts listing a scheme the sender has is sent
-  to on the next try (each refused send costs one card lookup and publishes nothing).
+  cached, whether it found a card or found there is none, with two exceptions. A card with no scheme
+  in common with the sender's own list (which includes `nip44+mlkem768` when the sender has hybrid
+  on) **SHOULD NOT** be cached, so a peer that starts listing a scheme the sender has is sent to on
+  the next try (each refused send costs one card lookup and publishes nothing). And a sender with
+  hybrid on keeps "there is none" only when **every** relay it asked answered: a "none" from the
+  relays that answered first may just mean the one holding the card was slow, and keeping it would
+  send `nip44` to a first contact (or refuse a peer seen with hybrid) for the whole window after the
+  card is back. A card that has a scheme in common is cached even when the send is refused by the
+  no-downgrade rule below: that refusal comes from the sender's record of sightings, which is checked
+  again on every send against the cached card, not from the card alone (a hybrid message from the
+  peer lifts it at once), and a newer card that lifts it is noticed within the window, like any
+  other change to a card.
+- Where the card is asked. A sender asks its own relays. A sender with hybrid on whose own relays
+  have no card for the peer also asks the peer's own relays: those that the peer's NIP-65 relay list
+  (kind `10002`, signed by the peer) marks `write` or leaves unmarked, since NIP-65 says to read
+  events from a user on that user's write relays. Reference: at most 3 of them, in the order listed,
+  skipping any the sender already asked; only public `wss://` hosts, the same check as for any relay
+  a peer advertises; the list and the card are accepted only when signed by the peer. It is one more
+  round of the same lookup (each relay gets 8 s to connect and 8 s to answer, relays in parallel),
+  made only when the first found nothing, and its answer is cached like any other. A sender with
+  hybrid off asks its own relays only.
 - A scheme the sender lists but has no way to apply **MUST** fail the same way as no common scheme
   (it **MUST NOT** be replaced by a weaker one). In the reference implementation the scheme chosen is
-  what builds the seal, and any scheme other than `nip44` is refused there until its own seal exists.
+  what builds the seal, and a scheme other than `nip44` and `nip44+mlkem768` is refused there, as is
+  `nip44+mlkem768` to a peer whose card has no usable key.
 
-The reference implementation is `chooseEncryption` and `SUPPORTED_ENCRYPTION` in `@nostr-agx/nostr`;
-this build sends `nip44` only. Its transport refuses before the message is signed or encrypted (the
+The reference implementation is `chooseEncryption`, `SUPPORTED_ENCRYPTION` and
+`supportedEncryption` in `@nostr-agx/nostr`. A sender's list is `["nip44"]`, or
+`["nip44+mlkem768", "nip44"]` when the agent has hybrid turned on (it holds an ML-KEM-768 key:
+`NostrTransport`'s `mlKem` option, `agx identity hybrid-key` in the CLI). Its transport refuses before the message is signed or encrypted (the
 card lookup itself may sign a relay authentication challenge, so "before anything is signed" would
 claim too much), publishes nothing, and returns `ok: false`, `total: 0`, the typed error's fixed text
 (`AgxNoCommonEncryptionError`) and `code: "no_common_encryption"`. The code is what a caller branches
@@ -119,29 +140,313 @@ on; callers show their own words for it and never the card's:
   shortening the message.
 - The gateway answers HTTP 409 with the error code `no_common_encryption`.
 
-Limits of this rule. These six are known and are left for later changes, starting with NOS-31,
-which introduces the first scheme other than `nip44`:
+Other rumors an agent seals. The rule covers a rumor the host builds itself and sends to one peer in
+a gift wrap, not only messages: a Buzz room key share (`agx room share` and `agx room rotate`) is
+sealed with the scheme a message to that member would get (hybrid included, with the same
+no-downgrade rule and sighting record below), and is refused where a message would be. A refused
+member gets nothing; `room share` and `room rotate` list it under `refused` with the error's fixed
+text and a `code` (`encryption_downgrade` for the no-downgrade rule, `no_common_encryption` for the
+rest; `not_member` and `invalid_pubkey` for the other refusals), and still deliver to the other
+members. `room share` exits 6, like `agx send`, when no member received the key and every refusal is
+an encryption refusal, and 2 when no member received it for mixed reasons. `room rotate` keeps the
+new key armed either way, but exits 6 when a member was refused for encryption (2 when other
+refusals are mixed in), so a member left without the new key is not missed. Both print the command
+that re-shares to those members once their cards can be read (`agx room share <room> <npub...>`).
+Reference: `NostrTransport.wrapRumorFor(to, rumor)`, passed to `shareRoomKey` as its `wrap`. The
+share rumor does not carry the sender's ML-KEM key tag ("Sender key in the rumor", below): the host
+builds it, and a member answers the sender by its card.
+
+Limits of this rule (NOS-30), and where each stands now that `nip44+mlkem768` exists:
 
 - A card that cannot be found reads as legacy, so a party that can keep a peer's card from a sender's
-  relays can hold that sender to `nip44`. A scheme stronger than `nip44` must settle how a sender
-  avoids that before anyone relies on it.
-- A card that is unreadable in any other field is dropped whole, so it also reads as legacy even when
-  it carries an `encryption` list (it is not refused, and not read for the list). Which of the two a
-  stronger scheme needs is undecided.
+  relays can hold that sender to `nip44`. Addressed in part: once a sender with hybrid on has seen a
+  peer use hybrid, a hidden card no longer lets it send `nip44` ("No downgrade after hybrid was seen",
+  below). First contact is still trust on first use.
+- A card that is unreadable in any other field was dropped whole, so it read as legacy even when it
+  carried an `encryption` list. Addressed: the encryption fields are read on their own (below).
 - The card is asked of the sender's own relays only, not of the peer's own relays, so a peer whose
-  card sits elsewhere reads as legacy.
-- Receipts (`3839`) are not covered and still travel as `nip44`; this rule covers messages (rumor kind
-  `3838`).
+  card sits elsewhere reads as legacy. Addressed in part, for a sender with hybrid on: when its own
+  relays have no card, it also asks the peer's own write relays ("Where the card is asked", above).
+  A sender with hybrid off asks its own relays only, so for it a card that sits elsewhere still reads
+  as legacy.
+- Receipts (`3839`) were not covered and travelled as `nip44`. Addressed for an agent with hybrid on:
+  its receipts are negotiated like messages. An agent with hybrid off still sends them as `nip44`.
 - "No card" is concluded once one relay answers with nothing while the others time out or refuse, so
   the relay that holds the card is never heard, and that answer is cached like any other. A party
   that can answer for one of the sender's relays and keep the rest from answering can therefore hold
-  the sender to legacy `nip44` for the cache window.
+  the sender to legacy `nip44` for the cache window. Addressed in part, for a sender with hybrid on:
+  it keeps "there is none" only when every relay it asked answered, it also asks the peer's own
+  write relays, and a peer it has seen use hybrid is refused rather than sent `nip44` (the
+  no-downgrade rule, below). The send in hand still reads a first contact with no card as legacy
+  (trust on first use). For a sender with hybrid off it stands as it was, and is harmless: `nip44`
+  is the only scheme it sends, so there is no weaker scheme to be held to.
 - A relay can serve an older card that its author signed and has since replaced. The signature still
   checks, so the sender reads the older `encryption` list, and caches it if it has a scheme in common.
+  Addressed in part, for a sender with hybrid on: once it has seen the peer use hybrid, the same or an
+  older card that no longer lists hybrid is refused rather than sent `nip44`, and a relay cannot lower
+  the newest sighting (the no-downgrade rule, below). Before any sighting, an older card is read as
+  it is (trust on first use). For a sender with hybrid off it is harmless, for the same reason.
 
-Both of the last two are harmless while `nip44` is the only scheme: there is no weaker scheme to be
-held to, so the worst case is a message sent as `nip44` or a refusal. They **MUST** be handled
-before a second scheme relies on this rule; a later change does that for the hybrid scheme.
+No downgrade after hybrid was seen. A sender with hybrid on **MUST NOT** send a scheme other than
+`nip44+mlkem768` to a peer once it has seen that peer use hybrid, unless the card it reads now is
+**newer** (a greater `created_at`) than the newest sighting and no longer lists it: a peer withdraws
+hybrid only by signing a newer card. A sighting is either:
+
+- a signed card of the peer listing `nip44+mlkem768` with a well-formed key (1,184 bytes from
+  canonical base64; FIPS 203's §7.2 check runs later, when a seal is made), at the card's
+  `created_at`, as signed (not limited to the receiver's clock: a card dated ahead only protects the
+  peer that signed it); or
+- a `nip44+mlkem768` seal from the peer that this agent opened (signature verified, every rumor check
+  passed), at the rumor's `created_at` or now, whichever is earlier (the rumor's time is used unless
+  it is later than now). So the reply or result to a peer that just sent hybrid is never classical,
+  whether or not its card can be found.
+
+The newest sighting is kept (a relay that later serves an older card cannot lower it). A missing
+card, a lookup no relay answered, the same card, or an older card (a rollback a relay can serve) is
+refused like no common scheme (reference: `AgxEncryptionDowngradeError`, a kind of
+`AgxNoCommonEncryptionError`, so the same `code: "no_common_encryption"`). Without this rule a relay
+that hides the card turns the post-quantum layer off.
+
+The record of sightings **SHOULD** outlive the process. Reference: `HybridSeenStore`
+(`NostrTransport`'s `mlKem.seenStore`; default in memory per identity); the CLI keeps it in
+`profiles/<name>/hybrid-seen.json` (0600; refused when other users can read it), merged with what is
+on disk on every write under a lock file. A store is capped (reference 10,000 peers); a full store
+refuses new peers and **MUST NOT** evict one, since forgetting a peer is a downgrade; past the cap, a
+new peer has first-contact protection only. The one exception is the answered tier below.
+
+What is saved. Anyone can send a hybrid seal from a fresh key, so inbound sightings are not saved
+as they arrive, or strangers could fill the store. The store holds card sightings, and an inbound
+sighting once the agent sends (or replies) to that peer. A peer saved only because the agent answered
+its hybrid message (a reply or receipt, with no card sighting) goes in a separate tier, capped
+(reference 10,000) and dropping the oldest when full, so answering strangers cannot fill the store;
+dropping one only returns that peer to first-contact protection, which it would have without the
+entry. Card sightings are never evicted, and a peer whose card is seen moves to the kept tier (reference:
+`record(peer, t, { answered: true })`; the CLI file's `answered` map). Other inbound sightings are kept in memory
+only, in a bounded list that drops the oldest (reference 4,096 peers); they protect replies made in
+the same process. Every saved sighting is also kept in memory, so a store that is full or fails to
+save still protects the process that saw it. A store that cannot be read is a refusal
+(`no_common_encryption`, reference `AgxEncryptionRecordUnavailableError`, in fixed words), never a
+send.
+
+The encryption fields of a card (`encryption` and `encryptionKeys`) are read on their own, with their
+own bounds, apart from the rest of the card (reference: `parsePeerEncryption`). A card that is
+unreadable in another field (a long `org`, too many capabilities) is still read for its scheme list
+and key, so it cannot read as legacy when it lists something stronger. Its other fields are dropped
+as before.
+
+Limits of this rule:
+
+- A card that cannot be found on first contact reads as legacy, so a party that can keep a peer's
+  card from a sender's relays from the start, and before the peer ever sends hybrid, can hold that
+  sender to `nip44` (trust on first use).
+- A library host that supplies no persistent store keeps sightings in memory, for the life of the
+  process. A CLI write that cannot take the lock within its timeout is not saved (it is logged and
+  kept in memory); it is saved again on the next card read or send to that peer.
+- The CLI lock wait is synchronous: under contention a write blocks the whole process, `agx serve`
+  included, for up to the 2 s timeout. The lock holds a random token and is released only while it
+  still holds that token; a lock older than 10 s (its holder died, or stalled that long) is taken
+  over by renaming it aside and checking it is the one seen. A holder that stalls past 10 s can then
+  overlap with the next writer, and one of the two writes may be lost (never torn: each write renames
+  a whole file). To catch that, every write of the file (a sighting, a learned key, a forget) has two
+  tries, each under a lock of its own, and checks just before its rename that the lock file still
+  holds its own token. If another writer took the lock over, its file is stale (it read before that
+  writer wrote, so it can be missing a newer sighting that writer saved), so it is not renamed, and
+  the next try reads again, applies its change to what is there now and writes. The write of a
+  sighting also reads the file again after its rename, still holding the lock, and checks that the
+  sighting is there (the same or a newer time; a sighting is never weakened); if another writer's file
+  replaced it, the next try merges and writes again. A key or a forget has no check after the rename.
+  If the second try fails a check too, the write is not saved (it is logged and kept in memory), as
+  when the lock times out. What is left: the token check and the rename are two steps, so a writer
+  that takes the lock over and finishes in the gap between them is still overwritten, by any of the
+  three writers; the re-read after a sighting's rename cannot see an entry its writer never read, so
+  an overwrite that lands after it is not caught; a key or a forget is not read back after its rename,
+  so an overwrite of its own change is not caught (a lost key means a reply needs the card again; a
+  lost forget leaves the peer protected); and two writers can race any of these checks. A sighting
+  lost in any of these ways is saved again on the next card read or send to that peer.
+- An agent that answers any peer (for example `authorize: "accept-all"`) lets anyone fill the
+  answered tier with requests from fresh keys; that pushes out older answered peers (back to
+  first-contact protection), never card sightings. A denied request gets no answer and saves nothing;
+  inbound seals alone save nothing.
+- An inbound sighting of a peer this agent has not sent to does not outlive the process, and the
+  in-memory list drops the oldest when strangers flood it; such a peer, if its card is then hidden,
+  has first-contact protection only.
+- A peer that sent hybrid without the sender key tag (an older build) and has no card cannot be
+  answered: nip44 is refused and there is no key to seal to. The current build always carries the
+  tag (see "Sender key in the rumor"), so a hybrid requester without a card is answered.
+- A key learned from a message of a peer this agent has not answered stays in memory only (the same
+  bounded list as inbound sightings, 4,096 peers, oldest dropped); a saved key may be dropped when
+  the store's key cap is reached (reference 1,000, oldest first), and a later reply then needs the
+  card again. Dropping a key is never a downgrade: the sighting stays.
+- A sender with hybrid on asks the peer's own relays for a card only when its own relays have none,
+  and only up to 3 of the peer's write relays (the first 3 it lists, taken after the reference
+  limits on a relay list: the first 20 distinct `r` tags, then the first 10 of those that pass the
+  public `wss://` check, read-only relays counted among them, so a peer that lists 10 read-only
+  relays first leaves no write relay to ask). So a card on a later relay is
+  not found, and a card on the sender's relays that is older, or lists no hybrid, hides a newer one
+  that sits only on the peer's relays. A party that controls every relay asked (the sender's, and the
+  peer's write relays), or that keeps the peer's relay list off the sender's relays so there is
+  nothing more to ask, can still hide the card: trust on first use still stands. A relay list that
+  could not be read is remembered as empty for the cache window (as for routing), so the peer's
+  relays are not asked for the card in that window. A sender with hybrid off asks its own relays
+  only.
+- A room key share to a first contact whose card cannot be found goes out as `nip44`, even from an
+  agent with hybrid on: trust on first use, as for a message. A room key outlives any one message,
+  so a party that can hide the member's card from the sender and record the wrap gets a long-lived
+  key that a later break of secp256k1 alone would open. Not addressed: a strict mode that refuses a
+  share when no card is found is a possible later choice for the owner, not built here.
+- Receipts (`3839`) from an agent with hybrid on are negotiated like messages (same scheme, same
+  no-downgrade rule; a refused receipt is not published). An agent with hybrid off sends receipts as
+  `nip44` and looks up no card for them, as before.
+- The rule is on the sending side only. An agent with hybrid on still accepts classical `nip44` seals
+  from anyone, including peers it advertised hybrid to: a peer, or whoever controls its relays,
+  can still choose to send it classical messages.
+
+Changes for agents with hybrid off. Nearly nothing changes for an agent that holds no ML-KEM key,
+but not quite nothing:
+
+- A card that is unreadable in another field but lists only `nip44+mlkem768` was read as legacy and
+  sent `nip44`; it is now read for its list and refused with `no_common_encryption`.
+- A validly signed hybrid seal addressed to it is still discarded, but is now counted and logged on
+  its own ("this agent holds no ML-KEM key"), by poll and by the live listener, where before it was
+  discarded with the junk.
+- A room key share to a member whose card lists no scheme it sends (for instance only
+  `nip44+mlkem768`) went out as `nip44`; it is now refused like a message to that member. To any
+  other member a share goes out with the same `nip44` seal as before, but the member's card is now
+  looked up first, one lookup per member named (as for a message).
+- `agx room receive` now reports hybrid seals it cannot open (`unsupportedScheme` in its JSON, and a
+  warning), where before they were skipped without a word; it then no longer says "no key shares in
+  the window".
+
+## Hybrid post-quantum seal: `nip44+mlkem768` (normative)
+
+Goal: a party that records relay traffic today and later breaks **either** secp256k1 **or**
+ML-KEM-768 (FIPS 203) still cannot read the rumor. It changes the seal only; the wrap, its tags,
+expiration and proof-of-work are exactly as in "Transport envelope".
+
+Key and card. An agent that receives `nip44+mlkem768` holds an ML-KEM-768 key pair of its own,
+generated from a CSPRNG and **never derived** from its Nostr key. Its Agent Card lists
+`nip44+mlkem768` in `encryption` and carries the encapsulation key `ek` (1,184 bytes) as RFC 4648
+base64 with padding (1,580 characters) in
+`"encryptionKeys": { "nip44+mlkem768": "<base64 ek>" }`. The card is signed by the agent's Nostr
+key, so a reader that checks the card event's signature and author (as for any card) knows the key
+is the agent's. A reader accepts only exactly 1,184 bytes from canonical base64; a card that lists the
+scheme without a usable key is refused for that scheme (a sender **MUST NOT** fall back to `nip44`
+for it). Before sealing, the sender **MUST** run FIPS 203's encapsulation-key check (§7.2).
+
+Sending (the seal, kind `13`, no tags, signed by the sender as always). Its `content` is the hybrid
+payload over the rumor JSON, and nothing else; the signer does no NIP-44 encryption for the seal:
+
+```
+content  = "agx-hybrid-nip44-mlkem768-v1" ":" base64(ct) ":" NIP-44 v2 payload
+(ct, ss) = ML-KEM-768.Encaps(recipient ek)                          ct 1,088 B, ss 32 B
+k        = HKDF-SHA256(ikm  = ss,
+                       salt = UTF-8 "agx-hybrid-nip44-mlkem768-v1",
+                       info = ct || SHA3-256(ek) || senderPubkey || recipientPubkey,
+                       L    = 32)
+payload  = NIP-44 v2 encrypt(rumor JSON, conversation_key = k)      (fresh random nonce)
+```
+
+The pubkeys are the raw 32-byte x-only keys, sender first; `base64(ct)` is RFC 4648 with padding,
+exactly 1,452 characters, and a reader accepts only that one spelling. The seal's signature covers
+the whole content, `ct` included. The wrap is then built exactly as today: the seal JSON
+NIP-44-encrypted to the recipient under a **fresh one-time key per wrap**, never cached or reused.
+
+Why it holds. The rumor sits behind two independent keys in a row: the wrap's NIP-44 key (ECDH of
+the one-time key and the recipient's key: the **classical half**) and `k` (ML-KEM-768: the
+post-quantum half). Breaking secp256k1 opens the wrap and shows only `ct` and the inner payload;
+breaking ML-KEM-768 alone does not reach `ct`, which only ever travels inside the wrap. Sender
+authentication is the seal's Schnorr signature, as before; the binding of both pubkeys and
+SHA3-256(ek) in `k` is defence in depth.
+
+Receiving. After opening the wrap as today, a recipient **MUST** verify the seal's signature
+**before** it decapsulates or decrypts anything, then derive `k` with the **verified** seal signer as
+`senderPubkey` and itself as `recipientPubkey`, decrypt, and apply every rumor check of "Transport
+envelope" (rumor `pubkey` = seal signer, rumor `id`, `p` tag). Any failure discards the wrap, and
+nothing about which check failed leaves the recipient. A recipient may keep earlier ML-KEM keys and
+try them in turn, for a rotation overlap. A validly signed seal whose content names this scheme,
+received by an agent that holds no ML-KEM key, is reported apart from junk (reference: the
+`unsupported_scheme` outcome of `unwrapRumorDetailed`, counted and logged on its own by poll and the
+live listener) and then discarded, so no sender can make it be opened again on every poll. Any
+content starting `agx-hybrid-` counts as a hybrid scheme here, so a later version reads as a scheme
+this agent cannot open rather than as junk; only a seal whose signature checks out can get this far.
+A gift wrap the host reads from its inbox itself (reference: `NostrTransport.openGiftWrap`, which
+`agx room receive` passes to `receiveKeyShare` as its `unwrap`) is opened the same way: with the
+agent's ML-KEM keys, current and retired, and a hybrid seal that opens is a sighting of its sender,
+exactly as one `poll` opens: an inbound sighting, kept in memory for the rest of that process and
+saved only if the agent then sends to that peer ("What is saved", above). `agx room receive` sends
+nothing, so its sightings end with it; a later process, such as a separate `agx send`, does not have
+them and protects that peer only by its card. `agx room receive` counts the wraps it cannot open for want of an
+ML-KEM key (`unsupportedScheme` in its JSON, and a warning that they may be key shares), and does
+not record them as handled, so a later run that holds the key they were sealed to can still open
+them.
+`agx serve` gets key shares from the transport's own listener and poll, so it already opened
+hybrid shares this way.
+
+Sender key in the rumor (normative). A sender with hybrid on **MUST** put its own current ML-KEM-768
+`ek` in the rumor of every message, result and receipt it seals with `nip44+mlkem768`, as the tag
+`["agx-mlkem768", "<base64 ek>"]` (RFC 4648 with padding, 1,580 characters), and **MUST NOT** put it
+in a rumor sealed with `nip44`, so a classical message never says the sender holds a key. The rumor
+is encrypted and its author is the verified seal signer, so the key is as much the sender's as one
+from its signed card; a peer can answer a requester that never published a card.
+
+A recipient reads the tag only from a rumor it opened from a `nip44+mlkem768` seal, after every check
+above, and accepts it only if the value is exactly 1,580 characters (checked before decoding),
+canonical base64 of exactly 1,184 bytes, and passes FIPS 203's §7.2 check (every 12-bit coefficient
+below q = 3,329). A tag that fails, or more than one such tag, is ignored and logged; the message is
+still delivered. The tag in a `nip44` seal is ignored.
+
+Which key a reply uses: the peer's newest signed word wins. The message's time is its rumor's
+`created_at`, or now, if the rumor's time is later than now; the card's is its `created_at` as
+signed. A message newer than the card, or with no card, is answered by `nip44+mlkem768` to the
+message's key. A card at least as new as the message decides as before: its key if it lists hybrid,
+and a card that no longer lists hybrid allows `nip44` (the no-downgrade rule) and drops the learned
+key. A key is replaced only by one from a newer message, so once a newer key is known (in memory or
+saved), a relay replaying an older message cannot roll it back. A process that knows no key for the
+peer and holds no card (for example a fresh process that never answered it) takes the key from a
+replayed message still within its expiry and not yet in the seen list, and answers to that older
+key. The reply stays confidential: the classical wrap still protects it, and the peer keeps its old
+ML-KEM keys for opening. A learned key is kept like an inbound sighting ("What is saved"): in memory
+until the agent sends or replies to that peer, then saved with the sighting (reference CLI: in
+`hybrid-seen.json`, with the same lock and permissions).
+
+Not a NIP-59 seal. On this path the kind-`13` content is not a NIP-44 payload, so a generic NIP-59
+reader cannot open it: it is an AGX extension, used only with a peer that advertised it. Only the
+wrap must stay NIP-59 conformant, and it does. The scheme name is never put in a seal tag (NIP-59:
+seal tags are empty) and does not use NIP-44's reserved `#` version flag.
+
+Limits.
+
+- A seal outside its wrap (a recipient's log, disk or memory dump) is protected by ML-KEM-768 only.
+  Implementations **MUST NOT** log or persist seals.
+- The card's `ek` is vouched for by a secp256k1 signature only. Someone who can forge that signature
+  **when a message is sent** can substitute their own `ek`. Messages sent before secp256k1 falls keep
+  their protection.
+- The ML-KEM key is static: there is no forward secrecy, as with NIP-44 today. Losing the key loses
+  every message sealed to it. A replaced key **SHOULD** be kept, for opening only, until every wrap
+  sealed to it has expired (reference CLI: up to 3 replaced keys, each for 31 days). An owner **MAY**
+  destroy a kept key, or the current key, sooner, and then accepts that what was sealed to it can no
+  longer be opened (reference CLI: `agx identity hybrid-key list` names each key by a fingerprint, the
+  first 8 bytes of SHA-256 of its public key, and `revoke` destroys one; `rotate` and
+  `revoke <fingerprint>` refuse a key file the CLI cannot read, while `revoke --current --yes` and
+  `hybrid-key --force` replace it on purpose, each with a warning, and keep nothing from it; just
+  before it writes the file the CLI checks that no other run changed it, and starts over once if one
+  did, but there is no lock, so a change made in the narrow window between that check and the rename
+  can still be lost). A new Nostr
+  identity **MUST NOT** advertise the ML-KEM key of an earlier one: the shared key would link them.
+- The wrap's outer layer stays classical, so a future break of secp256k1 shows the sender's identity
+  (the seal's signer) and timing, not the content.
+- Sizes: the payload adds a fixed 1,482-byte prefix and removes the signer's NIP-44 layer. The
+  largest rumor a default-configured relay (65,536-byte events) accepts stays **28,672 bytes**, the
+  same as `nip44`, because the prefix fits in the padding the wrap already has at that size. Small
+  messages grow: a 1,000-byte rumor makes a wrap about 2 KB larger. No hybrid wrap is smaller than
+  about 4 KB, so a relay can tell that a pair uses hybrid.
+- The sender key tag takes 1,600 bytes of the rumor (reference `MLKEM_KEY_TAG_BYTES`), inside the same
+  28,672-byte bound. The reference counts it for every send of an agent with hybrid on (the size
+  check runs before the scheme is chosen), so such an agent's largest ASCII body is 25,871
+  characters, against 27,400 (`MAX_BODY`) with hybrid off; a larger one is refused as too large
+  before anything is signed.
+- The reference ML-KEM-768 is `@noble/post-quantum` (pure JavaScript, not independently audited, and
+  makes no constant-time claim).
 
 ## Retention (NIP-40) (normative)
 
