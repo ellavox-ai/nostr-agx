@@ -51,6 +51,8 @@ import { configError } from "./errors.js";
  *                                         `agx gateway` outbound requester replay-protection ids
  *     profiles/<name>/tailscale.json       opt-in Tailscale auth key / OAuth client secret
  *                                         (only when `agx tailscale enable` stored one)
+ *     profiles/<name>/tailscale.json.lock  held for the milliseconds one write of
+ *                                         tailscale.json takes (see config-lock.ts)
  */
 
 export function agxHome(): string {
