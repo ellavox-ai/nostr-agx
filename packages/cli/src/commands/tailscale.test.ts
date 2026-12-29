@@ -1,13 +1,15 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { createServer, type Server } from "node:http";
 import { hostname } from "node:os";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { TailscaleStartOptions } from "@nostr-agx/tailscale";
-import { getProfile } from "../lib/config.js";
+import { getProfile, updateProfile } from "../lib/config.js";
 import { setCredential } from "../lib/credentials.js";
 import { createIdentity } from "../lib/identity.js";
 import { configPath, tailscaleSecretsPath } from "../lib/paths.js";
 import { setRuntimeForTests } from "../lib/runtime.js";
 import { setStdinForTests } from "../lib/stdin.js";
+import { saveTailscaleSecret } from "../lib/tailscale/credentials.js";
 import { setTailscaleStarterForTests } from "../lib/tailscale/index.js";
 import { TAILNETS_MINT_SCOPE } from "../lib/tailscale/ellaworx.js";
 import { type HeldConfigLock, holdConfigLockUntilSomeoneWaits, PATIENT_TEST_MS } from "../test/config-lock-helpers.js";
@@ -349,6 +351,340 @@ describe("agx tailscale up / disable", () => {
 			enabled: false,
 			forgot: true,
 		});
+	});
+});
+
+describe("agx tailscale enable checks the node before it saves anything", () => {
+	// Made fresh for every run.
+	const OTHER = `tskey-auth-k0000000000CNTRL-${Math.random().toString(16).slice(2, 18)}`;
+	const MINTED = `tskey-auth-k7777777777CNTRL-${Math.random().toString(16).slice(2, 18)}`;
+	let restoreFetch: (() => void) | null = null;
+	afterEach(() => {
+		restoreFetch?.();
+		restoreFetch = null;
+	});
+
+	function rejectingStarter(): void {
+		calls = [];
+		restoreStarter = setTailscaleStarterForTests(async (options) => {
+			calls.push({ options, stopped: false });
+			throw new Error("fake launcher: the control server refused the key");
+		});
+	}
+
+	it("saves neither the opt-in nor the key when the node cannot start", async () => {
+		rejectingStarter();
+		const run = await withStdin(KEY, () => agx("tailscale", "enable", "--auth-key-stdin"));
+		expect(run.code).not.toBe(0);
+		expect(calls).toHaveLength(1);
+		expect(getProfile("default").tailscale.enabled).toBe(false);
+		expect(existsSync(tailscaleSecretsPath("default"))).toBe(false);
+		expect(existsSync(configPath())).toBe(false);
+		expect(`${run.stdout}${run.stderr}`).not.toContain(KEY);
+	});
+
+	it("saves neither the opt-in nor the client secret when the OAuth service refuses", async () => {
+		fakeStarter();
+		restoreFetch = setRuntimeForTests({
+			fetch: async () => new Response(JSON.stringify({ error: "invalid_client" }), { status: 401 }),
+		});
+		const run = await withStdin(CLIENT_SECRET, () =>
+			agx(
+				"tailscale",
+				"enable",
+				"--oauth-url",
+				"https://auth.example.test/token",
+				"--oauth-client-id",
+				"client-id",
+				"--oauth-client-secret-stdin",
+			),
+		);
+		expect(run.code).not.toBe(0);
+		expect(calls).toHaveLength(0);
+		const profile = getProfile("default");
+		expect(profile.tailscale.enabled).toBe(false);
+		expect(profile.tailscale.oauth.clientId).toBeNull();
+		expect(existsSync(tailscaleSecretsPath("default"))).toBe(false);
+		expect(`${run.stdout}${run.stderr}`).not.toContain(CLIENT_SECRET);
+	});
+
+	it("keeps an earlier opt-in and key as they were when a new key is refused", async () => {
+		fakeStarter();
+		const first = await withStdin(KEY, () => agx("tailscale", "enable", "--auth-key-stdin"));
+		expect(first.code, first.stderr).toBe(0);
+		const before = readFileSync(tailscaleSecretsPath("default"), "utf8");
+
+		calls = [];
+		restoreStarter?.();
+		restoreStarter = setTailscaleStarterForTests(async (options) => {
+			calls.push({ options, stopped: false });
+			throw new Error("fake launcher: the control server refused the key");
+		});
+		const second = await withStdin(OTHER, () =>
+			agx("tailscale", "enable", "--auth-key-stdin", "--hostname", "agx-changed"),
+		);
+		expect(second.code).not.toBe(0);
+		expect(calls).toHaveLength(1);
+		expect(readFileSync(tailscaleSecretsPath("default"), "utf8")).toBe(before);
+		expect(statSync(tailscaleSecretsPath("default")).mode & 0o777).toBe(0o600);
+		expect(getProfile("default").tailscale).toMatchObject({ enabled: true, hostname: null });
+	});
+
+	it("leaves the profile as it was when the key file cannot be written after a good check", async () => {
+		calls = [];
+		restoreStarter = setTailscaleStarterForTests(async (options) => {
+			const call: StartedCall = { options, stopped: false };
+			calls.push(call);
+			// While the node starts, a folder takes the place of the key file: the
+			// check passes and the write that follows it fails.
+			mkdirSync(tailscaleSecretsPath("default"), { recursive: true });
+			return { url: PROXY_URL, stop: async () => void (call.stopped = true) };
+		});
+		const run = await withStdin(KEY, () => agx("tailscale", "enable", "--auth-key-stdin"));
+		expect(run.code).not.toBe(0);
+		expect(calls, "the node was not checked first").toHaveLength(1);
+		expect(calls[0].stopped).toBe(true);
+		expect(getProfile("default").tailscale.enabled, "opted in without a key").toBe(false);
+		expect(existsSync(configPath())).toBe(false);
+		expect(`${run.stdout}${run.stderr}`).not.toContain(KEY);
+	});
+
+	it("leaves the profile as it was when the OAuth client secret cannot be written after a good check", async () => {
+		calls = [];
+		restoreStarter = setTailscaleStarterForTests(async (options) => {
+			const call: StartedCall = { options, stopped: false };
+			calls.push(call);
+			// While the node starts, a folder takes the place of the secret file: the
+			// check passes and the write that follows it fails.
+			mkdirSync(tailscaleSecretsPath("default"), { recursive: true });
+			return { url: PROXY_URL, stop: async () => void (call.stopped = true) };
+		});
+		restoreFetch = setRuntimeForTests({
+			fetch: async () => new Response(JSON.stringify({ authKey: MINTED }), { status: 200 }),
+		});
+		const run = await withStdin(CLIENT_SECRET, () =>
+			agx(
+				"tailscale",
+				"enable",
+				"--oauth-url",
+				"https://auth.example.test/token",
+				"--oauth-client-id",
+				"client-id",
+				"--oauth-client-secret-stdin",
+			),
+		);
+		expect(run.code).not.toBe(0);
+		expect(calls, "the node was not checked first").toHaveLength(1);
+		expect(resolvedKey(calls[0])).toBe(MINTED);
+		expect(calls[0].stopped).toBe(true);
+		const profile = getProfile("default");
+		expect(profile.tailscale.enabled, "opted in without a client secret").toBe(false);
+		expect(profile.tailscale.authMode).toBe("key");
+		expect(profile.tailscale.oauth.clientId).toBeNull();
+		expect(existsSync(configPath())).toBe(false);
+		expect(`${run.stdout}${run.stderr}`).not.toContain(CLIENT_SECRET);
+	});
+
+	it("checks the key it is about to store, even when another key is in the environment", async () => {
+		fakeStarter();
+		process.env.AGX_TAILSCALE_AUTH_KEY = OTHER;
+		const run = await withStdin(KEY, () => agx("tailscale", "enable", "--auth-key-stdin"));
+		expect(run.code, run.stderr).toBe(0);
+		expect(calls).toHaveLength(1);
+		expect(resolvedKey(calls[0])).toBe(KEY);
+		expect(readFileSync(tailscaleSecretsPath("default"), "utf8")).toContain(KEY);
+	});
+
+	it("saves the opt-in and the key, privately, once the node has started", async () => {
+		fakeStarter();
+		const run = await withStdin(KEY, () =>
+			agx("tailscale", "enable", "--auth-key-stdin", "--hostname", "agx-saved"),
+		);
+		expect(run.code, run.stderr).toBe(0);
+		expect(calls).toHaveLength(1);
+		expect(calls[0].stopped).toBe(true);
+		expect(getProfile("default").tailscale).toMatchObject({ enabled: true, authMode: "key", hostname: "agx-saved" });
+		expect(statSync(tailscaleSecretsPath("default")).mode & 0o777).toBe(0o600);
+		expect(readFileSync(tailscaleSecretsPath("default"), "utf8")).toContain(KEY);
+	});
+
+	it("checks an OAuth client secret before storing it, then stores it privately", async () => {
+		fakeStarter();
+		const bodies: string[] = [];
+		restoreFetch = setRuntimeForTests({
+			fetch: async (_url, init) => {
+				bodies.push(String(init?.body ?? ""));
+				return new Response(JSON.stringify({ authKey: MINTED }), { status: 200 });
+			},
+		});
+		const run = await withStdin(CLIENT_SECRET, () =>
+			agx(
+				"tailscale",
+				"enable",
+				"--oauth-url",
+				"https://auth.example.test/token",
+				"--oauth-client-id",
+				"client-id",
+				"--oauth-client-secret-stdin",
+			),
+		);
+		expect(run.code, run.stderr).toBe(0);
+		expect(bodies).toHaveLength(1);
+		expect(calls).toHaveLength(1);
+		expect(resolvedKey(calls[0])).toBe(MINTED);
+		expect(getProfile("default").tailscale).toMatchObject({ enabled: true, authMode: "oauth" });
+		expect(statSync(tailscaleSecretsPath("default")).mode & 0o777).toBe(0o600);
+		expect(readFileSync(tailscaleSecretsPath("default"), "utf8")).toContain(CLIENT_SECRET);
+		expect(`${run.stdout}${run.stderr}`).not.toContain(CLIENT_SECRET);
+		expect(`${run.stdout}${run.stderr}`).not.toContain(MINTED);
+	});
+
+	it("checks the client secret that was piped, not the one in the environment, and stores that one", async () => {
+		fakeStarter();
+		const fromEnvironment = `env-secret-${Math.random().toString(16).slice(2, 12)}`;
+		process.env.AGX_TAILSCALE_OAUTH_CLIENT_SECRET = fromEnvironment;
+		const bodies: string[] = [];
+		restoreFetch = setRuntimeForTests({
+			fetch: async (_url, init) => {
+				bodies.push(String(init?.body ?? ""));
+				return new Response(JSON.stringify({ authKey: MINTED }), { status: 200 });
+			},
+		});
+		try {
+			const run = await withStdin(CLIENT_SECRET, () =>
+				agx(
+					"tailscale",
+					"enable",
+					"--oauth-url",
+					"https://auth.example.test/token",
+					"--oauth-client-id",
+					"client-id",
+					"--oauth-token-auth",
+					"post",
+					"--oauth-client-secret-stdin",
+				),
+			);
+			expect(run.code, run.stderr).toBe(0);
+			expect(bodies).toHaveLength(1);
+			expect(bodies[0], "the check did not use the secret about to be stored").toContain(CLIENT_SECRET);
+			expect(bodies[0]).not.toContain(fromEnvironment);
+			const stored = readFileSync(tailscaleSecretsPath("default"), "utf8");
+			expect(stored).toContain(CLIENT_SECRET);
+			expect(stored).not.toContain(fromEnvironment);
+		} finally {
+			delete process.env.AGX_TAILSCALE_OAUTH_CLIENT_SECRET;
+		}
+	});
+
+	it("still uses the hostname from the environment while checking the node", async () => {
+		fakeStarter();
+		process.env.AGX_TAILSCALE_HOSTNAME = "agx-from-env";
+		const run = await withStdin(KEY, () => agx("tailscale", "enable", "--auth-key-stdin"));
+		expect(run.code, run.stderr).toBe(0);
+		expect(calls[0].options.hostname).toBe("agx-from-env");
+		expect(getProfile("default").tailscale.hostname).toBeNull();
+	});
+});
+
+describe("an OAuth service that repeats the client secret in its error", () => {
+	const RESERVED_PORTS = new Set([7447, 53505]);
+	const hex = (length: number): string => Math.random().toString(16).slice(2).padEnd(length, "0").slice(0, length);
+	let servers: Server[] = [];
+	afterEach(async () => {
+		for (const server of servers) {
+			server.closeAllConnections();
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+		servers = [];
+	});
+
+	/** A token endpoint on a free local port that refuses every request and repeats the client secret it was sent. */
+	async function repeatingService(): Promise<{ url: string; received: string[] }> {
+		for (;;) {
+			const received: string[] = [];
+			const server = createServer((request, response) => {
+				let body = "";
+				request.on("data", (chunk) => (body += chunk));
+				request.on("end", () => {
+					const sent = new URLSearchParams(body).get("client_secret") ?? "";
+					received.push(sent);
+					response.writeHead(400, { "content-type": "application/json" });
+					response.end(JSON.stringify({ error: "invalid_client", error_description: `bad secret ${sent}` }));
+				});
+			});
+			await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+			const port = (server.address() as { port: number }).port;
+			if (!RESERVED_PORTS.has(port)) {
+				servers.push(server);
+				return { url: `http://127.0.0.1:${port}/oauth/token`, received };
+			}
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	}
+
+	/** A profile that has opted in to OAuth against `tokenUrl`, with no secret stored. */
+	function oauthProfile(tokenUrl: string): void {
+		const stored = getProfile("default").tailscale;
+		updateProfile("default", {
+			tailscale: {
+				...stored,
+				enabled: true,
+				authMode: "oauth",
+				oauth: { ...stored.oauth, tokenUrl, tokenAuth: "post", clientId: "client-id" },
+			},
+		});
+	}
+
+	function expectRefusedWithoutTheSecret(run: { code: number; stdout: string; stderr: string }, secret: string, received: string[]): void {
+		expect(received, "the service did not get the secret, so the test proves nothing").toEqual([secret]);
+		expect(run.code).not.toBe(0);
+		expect(run.stderr).toMatch(/HTTP 400/);
+		expect(`${run.stdout}${run.stderr}`).not.toContain(secret);
+	}
+
+	it("is not shown the secret that is piped to `enable`", async () => {
+		fakeStarter();
+		const secret = `piped-${hex(16)}`;
+		const service = await repeatingService();
+		const run = await withStdin(secret, () =>
+			agx(
+				"tailscale",
+				"enable",
+				"--oauth-url",
+				service.url,
+				"--oauth-client-id",
+				"client-id",
+				"--oauth-token-auth",
+				"post",
+				"--oauth-client-secret-stdin",
+			),
+		);
+		expectRefusedWithoutTheSecret(run, secret, service.received);
+		expect(existsSync(tailscaleSecretsPath("default"))).toBe(false);
+	});
+
+	it("is not shown the secret that the environment names", async () => {
+		fakeStarter();
+		const secret = `env-${hex(16)}`;
+		const service = await repeatingService();
+		oauthProfile(service.url);
+		process.env.AGX_TAILSCALE_OAUTH_CLIENT_SECRET = secret;
+		try {
+			const run = await agx("tailscale", "up");
+			expectRefusedWithoutTheSecret(run, secret, service.received);
+		} finally {
+			delete process.env.AGX_TAILSCALE_OAUTH_CLIENT_SECRET;
+		}
+	});
+
+	it("is not shown the secret that is stored for the profile", async () => {
+		fakeStarter();
+		const secret = `stored-${hex(16)}`;
+		const service = await repeatingService();
+		oauthProfile(service.url);
+		saveTailscaleSecret("default", { oauthClientSecret: secret });
+		const run = await agx("tailscale", "up");
+		expectRefusedWithoutTheSecret(run, secret, service.received);
 	});
 });
 
@@ -817,4 +1153,109 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 			}
 			expect(getProfile("default").tailscale.controlUrl).toBeNull();
 		}, PATIENT_TEST_MS);
+
+		/** A broker token endpoint on the mock server that answers as told. */
+		function tokenEndpoint(status: number, body: Record<string, unknown>, seen: string[] = []) {
+			const tokenUrl = `${mock.origin}/api/tailnet/oauth/token`;
+			const restore = setRuntimeForTests({
+				fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+					const url = String(input instanceof Request ? input.url : input);
+					if (url === tokenUrl) {
+						seen.push(`${new Headers(init?.headers).get("authorization") ?? ""} ${String(init?.body ?? "")}`);
+						return new Response(JSON.stringify(body), { status });
+					}
+					return fetch(input, init);
+				}) as typeof fetch,
+			});
+			serveTailnets([{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }], { ...CREDENTIAL, tokenUrl });
+			return restore;
+		}
+
+		const MINTED_KEY = `tskey-auth-k7777777777CNTRL-${Math.random().toString(16).slice(2, 18)}`;
+
+		it("saves neither the opt-in nor the minted secret when the node cannot start", async () => {
+			calls = [];
+			restoreStarter = setTailscaleStarterForTests(async (options) => {
+				calls.push({ options, stopped: false });
+				throw new Error("fake launcher: the control server refused the key");
+			});
+			await login([...CONTRACT.scopes]);
+			const restore = tokenEndpoint(200, { authKey: MINTED_KEY });
+			try {
+				const run = await agx("tailscale", "enable", "--ellaworx", "--json");
+				expect(run.code).not.toBe(0);
+				expect(calls).toHaveLength(1);
+				expect(getProfile("default").tailscale.enabled).toBe(false);
+				expect(existsSync(tailscaleSecretsPath("default"))).toBe(false);
+				expect(existsSync(configPath())).toBe(false);
+				expect(`${run.stdout}${run.stderr}`).not.toContain(CLIENT_SECRET);
+			} finally {
+				restore();
+			}
+		});
+
+		it("keeps an earlier opt-in, key and control server when the broker refuses the minted client", async () => {
+			delete process.env.AGX_TAILSCALE_CONTROL_URL;
+			fakeStarter();
+			const earlier = await withStdin(KEY, () =>
+				agx("tailscale", "enable", "--auth-key-stdin", "--control-url", "https://headscale.internal", "--no-up"),
+			);
+			expect(earlier.code, earlier.stderr).toBe(0);
+			const secretsBefore = readFileSync(tailscaleSecretsPath("default"), "utf8");
+			const configBefore = readFileSync(configPath(), "utf8");
+			await login([...CONTRACT.scopes]);
+			const restore = tokenEndpoint(401, { error: "invalid_client" });
+			try {
+				const run = await agx("tailscale", "enable", "--ellaworx");
+				expect(run.code).not.toBe(0);
+				expect(calls).toHaveLength(0);
+				expect(readFileSync(tailscaleSecretsPath("default"), "utf8")).toBe(secretsBefore);
+				expect(readFileSync(configPath(), "utf8")).toBe(configBefore);
+			} finally {
+				restore();
+			}
+		});
+
+		it("checks the minted client secret, not the one in the environment", async () => {
+			fakeStarter();
+			const fromEnvironment = `env-secret-${Math.random().toString(16).slice(2, 12)}`;
+			process.env.AGX_TAILSCALE_OAUTH_CLIENT_SECRET = fromEnvironment;
+			await login([...CONTRACT.scopes]);
+			const seen: string[] = [];
+			const restore = tokenEndpoint(200, { authKey: MINTED_KEY }, seen);
+			try {
+				const run = await agx("tailscale", "enable", "--ellaworx");
+				expect(run.code, run.stderr).toBe(0);
+				expect(seen).toHaveLength(1);
+				const basic = Buffer.from(seen[0].split(" ")[1] ?? "", "base64").toString("utf8");
+				expect(basic).toContain(CLIENT_SECRET);
+				expect(basic).not.toContain(fromEnvironment);
+			} finally {
+				delete process.env.AGX_TAILSCALE_OAUTH_CLIENT_SECRET;
+				restore();
+			}
+		});
+
+		it("leaves the profile as it was when the minted secret cannot be written after a good check", async () => {
+			calls = [];
+			restoreStarter = setTailscaleStarterForTests(async (options) => {
+				const call: StartedCall = { options, stopped: false };
+				calls.push(call);
+				// While the node starts, a folder takes the place of the secret file.
+				mkdirSync(tailscaleSecretsPath("default"), { recursive: true });
+				return { url: PROXY_URL, stop: async () => void (call.stopped = true) };
+			});
+			await login([...CONTRACT.scopes]);
+			const restore = tokenEndpoint(200, { authKey: MINTED_KEY });
+			try {
+				const run = await agx("tailscale", "enable", "--ellaworx");
+				expect(run.code).not.toBe(0);
+				expect(calls).toHaveLength(1);
+				expect(calls[0].stopped).toBe(true);
+				expect(existsSync(configPath()), "opted in without a secret").toBe(false);
+				expect(`${run.stdout}${run.stderr}`).not.toContain(CLIENT_SECRET);
+			} finally {
+				restore();
+			}
+		});
 	});
