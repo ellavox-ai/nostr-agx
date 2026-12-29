@@ -20,7 +20,13 @@ import {
 } from "../lib/identity.js";
 import { heading, info, json, kv, ok, say, warn } from "../lib/output.js";
 import { HardLinksUnavailableError, identityPath, PrivateFileExistsError } from "../lib/paths.js";
-import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
+import {
+	isOwnSecretKey,
+	refuseOwnSecretKey,
+	refuseSecretKey,
+	toDisplayNpub,
+	toHexPubkey,
+} from "../lib/peer.js";
 import { signNonceEvent } from "../lib/proof.js";
 import { readStdin } from "../lib/stdin.js";
 
@@ -219,7 +225,10 @@ export function identityAllowCommand(
 ): void {
 	const profileName = resolveProfileName(options.profile);
 	// Checked before anything is written, so a bad peer changes nothing.
-	const added = peers.map((peer) => toHexPubkey(peer, "peer"));
+	const added = peers.map((peer) => {
+		refuseOwnSecretKey(peer, profileName);
+		return toHexPubkey(peer, "peer");
+	});
 	// The list is extended as it is on disk when the config lock is held, not as it was read earlier.
 	updateProfile(profileName, (profile) => ({ allow: [...new Set([...profile.allow, ...added])] }));
 	for (const peer of peers) {
@@ -235,12 +244,32 @@ export function identityDenyCommand(
 	options: IdentityOptions,
 ): void {
 	const profileName = resolveProfileName(options.profile);
-	const remove = new Set(peers.map((p) => toHexPubkey(p, "peer")));
-	updateProfile(profileName, (profile) => ({
-		allow: profile.allow.filter((hex) => !remove.has(hex)),
-	}));
+	// A secret key is refused here, before the config lock is taken, as everywhere a peer is read, so
+	// `deny` never removes one or prints it.
 	for (const peer of peers) {
-		ok(`Removed ${toDisplayNpub(peer)} from the allowlist.`);
+		refuseSecretKey(peer, "peer");
+	}
+	// The list is read and filtered as it is on disk when the config lock is held, not as it was read earlier.
+	updateProfile(profileName, (profile) => {
+		// An entry stored by an older agx for an npub of the wrong length is not a valid peer any more, so it
+		// is taken out by exact match on the text stored in config.json (`agx config path` shows where it is;
+		// `identity allow --list` names such an entry by its position and does not show it). Anything else
+		// must be a valid peer.
+		const remove = new Set(
+			peers.map((p) => {
+				const listed = p.trim().toLowerCase();
+				return profile.allow.includes(listed) ? listed : toHexPubkey(p, "peer");
+			}),
+		);
+		return { allow: profile.allow.filter((hex) => !remove.has(hex)) };
+	});
+	for (const peer of peers) {
+		// This profile's own secret key is taken off the list like any entry, but an npub of it would show it.
+		ok(
+			isOwnSecretKey(peer, profileName)
+				? "This profile's own secret key is off the allowlist (not shown here)."
+				: `Removed ${toDisplayNpub(peer)} from the allowlist.`,
+		);
 	}
 }
 
@@ -257,8 +286,7 @@ export function identityAllowListCommand(options: IdentityOptions): void {
 	// An entry that is not a valid peer key may be a secret key pasted in by
 	// mistake, so it is named by its place in the list (counted from 1, as
 	// `agx doctor` counts) and its text is never printed. A peer key is 32 bytes
-	// (64 hex characters); `normalizePubkey` also accepts an npub that carries
-	// another number of bytes, so the length is checked here.
+	// (64 hex characters), which `normalizePubkey` requires; the length check is a second guard.
 	const allow: string[] = [];
 	const invalidPositions: number[] = [];
 	for (const [index, entry] of profile.allow.entries()) {
