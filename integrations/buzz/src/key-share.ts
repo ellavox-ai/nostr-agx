@@ -1,4 +1,6 @@
 import {
+	AgxEncryptionDowngradeError,
+	AgxNoCommonEncryptionError,
 	createRumor,
 	MESSAGE_KIND,
 	normalizePubkey,
@@ -6,6 +8,7 @@ import {
 	unwrapRumor,
 	wrapRumor,
 	type Rumor,
+	type UnwrappedRumor,
 } from "@nostr-agx/nostr";
 import type { Event } from "nostr-tools";
 import { decodeRoomKey, encodeRoomKey, ROOM_KEY_BYTES } from "./cipher.js";
@@ -15,9 +18,11 @@ import { decodeRoomKey, encodeRoomKey, ROOM_KEY_BYTES } from "./cipher.js";
  * A room key is generated OUTSIDE Buzz and must never reach the relay — not
  * the Buzz room relay, and not any other relay in the clear. The delivery is
  * AGX's existing point-to-point transport, NIP-59 gift wrap: the key rides a
- * kind-3838 rumor, NIP-44-encrypted into a kind-13 seal to the recipient, and
- * the seal into a one-time-keyed kind-1059 wrap. A relay of either kind sees
- * an opaque blob addressed to one pubkey; the Buzz relay sees nothing at all.
+ * kind-3838 rumor, encrypted into a kind-13 seal to the recipient, and the
+ * seal into a one-time-keyed kind-1059 wrap. The seal is NIP-44 by default;
+ * with the host transport's `wrap` it is whatever a message to that member
+ * would get (`nip44+mlkem768` included). A relay of either kind sees an
+ * opaque blob addressed to one pubkey; the Buzz relay sees nothing at all.
  *
  * The key share is NOT a task envelope: the rumor carries a
  * `room-key-share` discriminator tag and its content is a small JSON object,
@@ -57,11 +62,49 @@ export interface KeyShareDelivery {
 	wrapId: string;
 }
 
+/** Why a member got no share, as a value a caller can branch on:
+ * `invalid_pubkey` and `not_member` are the caller's input; the other two are
+ * the encryption refusals a message to that member would get too
+ * (`encryption_downgrade` for the no-downgrade rule, `no_common_encryption`
+ * for every other kind of that refusal). */
+export type KeyShareRefusalCode =
+	| "invalid_pubkey"
+	| "not_member"
+	| "no_common_encryption"
+	| "encryption_downgrade";
+
 export interface KeyShareRefusal {
 	recipient: string;
 	pubkey: string | null;
 	/** Why this peer got nothing: never key material. */
 	reason: string;
+	code: KeyShareRefusalCode;
+}
+
+/** Whether a refusal is one of the two encryption codes. */
+export function isEncryptionRefusal(refusal: Pick<KeyShareRefusal, "code">): boolean {
+	return refusal.code === "no_common_encryption" || refusal.code === "encryption_downgrade";
+}
+
+/** The `AgxNoCommonEncryptionError` family, by class or, for an error from a
+ * second copy of @nostr-agx/nostr, by name. */
+const NO_COMMON_ENCRYPTION_NAMES = new Set([
+	"AgxNoCommonEncryptionError",
+	"AgxEncryptionDowngradeError",
+	"AgxEncryptionRecordUnavailableError",
+]);
+
+function encryptionRefusalCode(err: unknown): KeyShareRefusalCode | null {
+	if (err instanceof AgxEncryptionDowngradeError) {
+		return "encryption_downgrade";
+	}
+	if (err instanceof AgxNoCommonEncryptionError) {
+		return "no_common_encryption";
+	}
+	if (err instanceof Error && NO_COMMON_ENCRYPTION_NAMES.has(err.name)) {
+		return err.name === "AgxEncryptionDowngradeError" ? "encryption_downgrade" : "no_common_encryption";
+	}
+	return null;
 }
 
 export interface ShareRoomKeyResult {
@@ -127,6 +170,15 @@ export async function shareRoomKey(params: {
 	/** Publish one wrap: `(wrap, recipientHex)`. The 1:1 transport's
 	 * `publishGiftWrap` is the expected implementation. */
 	publish: (wrap: Event, recipientPubkey: string) => Promise<unknown>;
+	/** Seal and wrap one member's share rumor. Default: `wrapRumor` with plain
+	 * `nip44`. A host with a `NostrTransport` passes its `wrapRumorFor`, so a
+	 * share gets the scheme a message to that member would (hybrid included),
+	 * and is refused where a message would be: a thrown
+	 * `AgxNoCommonEncryptionError` (or a kind of it, known by class or name)
+	 * puts that member in `refused` with the error's own fixed text and an
+	 * encryption `code`, and nothing is published to it. Any other error is
+	 * thrown. */
+	wrap?: (rumor: Rumor, recipientPubkey: string, nowSec: number) => Promise<Event>;
 	nowSec?: number;
 }): Promise<ShareRoomKeyResult> {
 	if (params.recipients.length === 0) {
@@ -145,11 +197,11 @@ export async function shareRoomKey(params: {
 	for (const recipient of params.recipients) {
 		const hex = normalizePubkey(recipient);
 		if (!hex) {
-			refused.push({ recipient, pubkey: null, reason: "not a valid npub or hex pubkey" });
+			refused.push({ recipient, pubkey: null, reason: "not a valid npub or hex pubkey", code: "invalid_pubkey" });
 			continue;
 		}
 		if (!allowed.has(hex)) {
-			refused.push({ recipient, pubkey: hex, reason: "not on the room's member list" });
+			refused.push({ recipient, pubkey: hex, reason: "not on the room's member list", code: "not_member" });
 			continue;
 		}
 		const rumor = createKeyShareRumor({
@@ -159,7 +211,19 @@ export async function shareRoomKey(params: {
 			recipientPubkey: hex,
 			nowSec,
 		});
-		const wrap = await wrapRumor({ signer: params.signer, rumor, recipientPubkey: hex, nowSec });
+		let wrap: Event;
+		try {
+			wrap = params.wrap
+				? await params.wrap(rumor, hex, nowSec)
+				: await wrapRumor({ signer: params.signer, rumor, recipientPubkey: hex, nowSec });
+		} catch (err) {
+			const code = encryptionRefusalCode(err);
+			if (code) {
+				refused.push({ recipient, pubkey: hex, reason: (err as Error).message, code });
+				continue;
+			}
+			throw err;
+		}
 		await params.publish(wrap, hex);
 		delivered.push({ recipient, pubkey: hex, wrapId: wrap.id });
 	}
@@ -209,8 +273,16 @@ export async function receiveKeyShare(params: {
 	event: Event;
 	/** Hex pubkeys whose key shares this client accepts. */
 	allowlist: string[];
+	/** Open the gift wrap; null when it does not open. Default: `unwrapRumor`
+	 * with the signer alone, which cannot open a `nip44+mlkem768` seal. A host
+	 * with a `NostrTransport` passes one over its `openGiftWrap`, which opens
+	 * hybrid with the agent's ML-KEM keys and notes the sender as seen using
+	 * hybrid. */
+	unwrap?: (event: Event) => Promise<UnwrappedRumor | null>;
 }): Promise<ReceiveKeyShareResult> {
-	const unwrapped = await unwrapRumor({ signer: params.signer, event: params.event });
+	const unwrapped = params.unwrap
+		? await params.unwrap(params.event)
+		: await unwrapRumor({ signer: params.signer, event: params.event });
 	if (!unwrapped) {
 		return null;
 	}
