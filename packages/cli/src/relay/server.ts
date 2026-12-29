@@ -167,6 +167,11 @@ function storeEvent(
 		applyDeletion(store, ev);
 	}
 	store.events.unshift(ev);
+	// Newest arrival first, so the end is what has been held longest. Not `created_at`,
+	// which a gift wrap backdates on purpose.
+	if (store.events.length > MAX_STORED_EVENTS) {
+		store.events.pop();
+	}
 	return { accepted: true };
 }
 
@@ -217,6 +222,8 @@ function matches(filter: Filter, ev: RelayEvent): boolean {
 
 export interface RelayOptions {
 	port?: number;
+	/** Accept a WebSocket upgrade that carries an `Origin` header, as every web page's does. */
+	allowBrowser?: boolean;
 	/** Also serve `wss://` on `tlsPort` using this key pair. */
 	tls?: { cert: string; key: string; port: number };
 	/** Called for every accepted event — powers `agx relay --verbose`. */
@@ -236,6 +243,47 @@ export interface RunningRelay {
 	close: () => Promise<void>;
 }
 
+/** Largest frame accepted, twice the 64 KiB an AGX event may be. `ws` allows 100 MiB by default. */
+const MAX_FRAME_BYTES = 128 * 1024;
+
+/** Caps on how much one REQ, one connection and the store may hold. They bound counts, not bytes or work. */
+const MAX_FILTERS = 10;
+const MAX_FILTER_KEYS = 32;
+const MAX_FILTER_VALUES = 256;
+const MAX_SUBSCRIPTIONS = 32;
+const MAX_STORED_EVENTS = 50_000;
+
+/** Why a REQ's filters are more than the relay takes, or null. */
+function refusedFilters(filters: unknown[]): string | null {
+	if (filters.length > MAX_FILTERS) {
+		return "error: too many filters";
+	}
+	for (const filter of filters) {
+		if (filter === null) {
+			return "error: invalid filter";
+		}
+		const values = Object.values(filter as Record<string, unknown>);
+		if (values.length > MAX_FILTER_KEYS) {
+			return "error: too many filter keys";
+		}
+		if (values.some((value) => Array.isArray(value) && value.length > MAX_FILTER_VALUES)) {
+			return "error: too many values in a filter";
+		}
+		// `matches` calls `includes` on the lists and REQ slices by `limit`: another type can
+		// throw there, and a throw in the message handler ends the process.
+		const { ids, kinds, authors, limit } = filter as Filter;
+		if (
+			[ids, kinds, authors].some((list) => list != null && !Array.isArray(list)) ||
+			(limit != null && typeof limit !== "number")
+		) {
+			return "error: invalid filter";
+		}
+	}
+	return null;
+}
+
+const EVENT_FIELDS = new Set(["id", "pubkey", "created_at", "kind", "tags", "content", "sig"]);
+
 interface RelaySubscription {
 	socket: WebSocket;
 	id: string;
@@ -248,7 +296,13 @@ function attach(
 	subscriptions: Set<RelaySubscription>,
 	options: RelayOptions,
 ): WebSocketServer {
-	const wss = new WebSocketServer({ server });
+	const wss = new WebSocketServer({
+		server,
+		maxPayload: MAX_FRAME_BYTES,
+		// A web page on any site can dial loopback, and its browser names the site in `Origin`.
+		verifyClient: ({ req }, done) =>
+			done(options.allowBrowser === true || req.headers.origin === undefined, 403),
+	});
 	// NIP-11: say what this relay is to a plain GET that asks for it. Any other plain
 	// request is left as it was. The `Access-Control-*` headers NIP-11 asks for are left
 	// out on purpose, so a page on another site cannot read the answer. A page that
@@ -262,6 +316,9 @@ function attach(
 	});
 	wss.on("connection", (socket) => {
 		const connectionSubscriptions = new Map<string, RelaySubscription>();
+		// Required: an oversized or malformed frame is an `error` on this socket, and one with no
+		// listener ends the process. `ws` closes the connection itself.
+		socket.on("error", () => {});
 		socket.on("close", () => {
 			for (const subscription of connectionSubscriptions.values()) {
 				subscriptions.delete(subscription);
@@ -279,6 +336,12 @@ function attach(
 				return;
 			}
 			const [verb] = msg;
+
+			// The id is echoed back, and serialising a deeply nested array overflows the stack.
+			if ((verb === "REQ" || verb === "CLOSE") && typeof msg[1] !== "string") {
+				socket.send(JSON.stringify(["NOTICE", "error: subscription id must be a string"]));
+				return;
+			}
 
 			if (verb === "EVENT") {
 				const rawEvent = msg[1];
@@ -298,7 +361,12 @@ function attach(
 					socket.send(JSON.stringify(["OK", rawId, false, "invalid: bad event signature"]));
 					return;
 				}
-				const ev = rawEvent as RelayEvent;
+				// Only the NIP-01 fields are kept. The signature covers nothing else, and an extra
+				// field nested deep enough overflows the stack when the event is sent back out.
+				// Filtered, not rebuilt, so the fields keep the order the publisher sent.
+				const ev = Object.fromEntries(
+					Object.entries(rawEvent as RelayEvent).filter(([field]) => EVENT_FIELDS.has(field)),
+				) as unknown as RelayEvent;
 				const result = storeEvent(store, ev);
 				if (!result.accepted) {
 					socket.send(JSON.stringify(["OK", ev.id, result.ok, result.reason]));
@@ -325,6 +393,17 @@ function attach(
 				const previous = connectionSubscriptions.get(subId);
 				if (previous) {
 					subscriptions.delete(previous);
+				}
+				const refused =
+					refusedFilters(filters) ??
+					(!previous && connectionSubscriptions.size >= MAX_SUBSCRIPTIONS
+						? "error: too many subscriptions"
+						: null);
+				if (refused) {
+					// CLOSED ends the id, so a subscription that had it goes too.
+					connectionSubscriptions.delete(subId);
+					socket.send(JSON.stringify(["CLOSED", subId, refused]));
+					return;
 				}
 				const subscription = { socket, id: subId, filters };
 				connectionSubscriptions.set(subId, subscription);
