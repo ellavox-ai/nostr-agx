@@ -3,7 +3,9 @@ import {
 	effectiveProfile,
 	getProfile,
 	resolveProfileName,
+	type Profile,
 	updateProfile,
+	withEnvOverrides,
 } from "../lib/config.js";
 import { getCredential } from "../lib/credentials.js";
 import { authError, configError, remoteError, usageError } from "../lib/errors.js";
@@ -455,7 +457,9 @@ export async function tailscaleEnableCommand(
 		validateControlUrl(options.controlUrl, "--control-url");
 	}
 
-	const next = updateProfile(profileName, (profile) => ({
+	// The new settings as a change to a given profile: applied to a fresh read for the check below, and
+	// again to the profile as it is on disk when the config lock is held.
+	const change = (profile: Profile) => ({
 		tailscale: {
 			...profile.tailscale,
 			enabled: true,
@@ -494,43 +498,56 @@ export async function tailscaleEnableCommand(
 						: profile.tailscale.oauth.tags,
 			},
 		},
-	}));
+	});
 
-	if (authKey || oauthSecret) {
-		saveTailscaleSecret(profileName, {
-			...(authKey ? { authKey } : {}),
-			...(oauthSecret ? { oauthClientSecret: oauthSecret } : {}),
-		});
-	}
-
-	const status = tailscaleStatusForProfile(profileName, next);
-	heading("agx tailscale enable");
-	kv("profile", profileName);
-	kv("enabled", "yes (opt-in)");
-	kv("auth", authMode === "oauth" ? "OAuth service" : "Tailscale auth key");
-	kv("hostname", status.hostname);
-	kv("state dir", stateDirDescription(status));
-	kv("transport", "SOCKS5 relay proxy (bundled tsnet)");
-	if (status.controlUrl) {
-		kv("control server", status.controlUrl);
-	}
-
-	if (options.up === false) {
-		info("Not starting the proxy yet (--no-up). Run `agx tailscale up` to check it.");
-		json({
-			profile: profileName,
-			enabled: true,
-			authMode,
-			hostname: status.hostname,
-			controlUrl: status.controlUrl,
-		});
-		return;
-	}
-
-	// A short start/stop verifies the credentials and the bundled launcher.
-	// Long-running commands start their own proxy through NostrTransport.
-	const proxy = await startTailscaleForProfile(profileName, effectiveProfile(profileName));
+	// A short start/stop verifies the credentials and the bundled launcher, with
+	// the new settings and the key or secret as they would be stored. Nothing is
+	// saved unless it works. Long-running commands start their own proxy through
+	// NostrTransport.
+	const current = getProfile(profileName);
+	const proxy =
+		options.up === false
+			? undefined
+			: await startTailscaleForProfile(
+					profileName,
+					withEnvOverrides({ ...current, ...change(current) }),
+					{ authKey, oauthClientSecret: oauthSecret },
+				);
 	try {
+		// The key first: if it cannot be written, the profile is still as it was. A
+		// stored key without the opt-in does nothing.
+		if (authKey || oauthSecret) {
+			saveTailscaleSecret(profileName, {
+				...(authKey ? { authKey } : {}),
+				...(oauthSecret ? { oauthClientSecret: oauthSecret } : {}),
+			});
+		}
+		const next = updateProfile(profileName, change);
+
+		const status = tailscaleStatusForProfile(profileName, next);
+		heading("agx tailscale enable");
+		kv("profile", profileName);
+		kv("enabled", "yes (opt-in)");
+		kv("auth", authMode === "oauth" ? "OAuth service" : "Tailscale auth key");
+		kv("hostname", status.hostname);
+		kv("state dir", stateDirDescription(status));
+		kv("transport", "SOCKS5 relay proxy (bundled tsnet)");
+		if (status.controlUrl) {
+			kv("control server", status.controlUrl);
+		}
+
+		if (!proxy) {
+			info("Not starting the proxy yet (--no-up). Run `agx tailscale up` to check it.");
+			json({
+				profile: profileName,
+				enabled: true,
+				authMode,
+				hostname: status.hostname,
+				controlUrl: status.controlUrl,
+			});
+			return;
+		}
+
 		kv("relay proxy", displayTailscaleProxyUrl(proxy.url));
 		info(
 			"Verified and stopped the node. `agx serve` and `agx gateway` start their own proxy when Tailscale is enabled.",
@@ -544,7 +561,7 @@ export async function tailscaleEnableCommand(
 			relayProxy: displayTailscaleProxyUrl(proxy.url),
 		});
 	} finally {
-		await proxy.stop();
+		await proxy?.stop();
 	}
 }
 
