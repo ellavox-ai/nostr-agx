@@ -217,6 +217,8 @@ function matches(filter: Filter, ev: RelayEvent): boolean {
 
 export interface RelayOptions {
 	port?: number;
+	/** Accept a WebSocket upgrade that carries an `Origin` header, as every web page's does. */
+	allowBrowser?: boolean;
 	/** Also serve `wss://` on `tlsPort` using this key pair. */
 	tls?: { cert: string; key: string; port: number };
 	/** Called for every accepted event — powers `agx relay --verbose`. */
@@ -236,6 +238,9 @@ export interface RunningRelay {
 	close: () => Promise<void>;
 }
 
+/** Largest frame accepted, twice the 64 KiB an AGX event may be. `ws` allows 100 MiB by default. */
+const MAX_FRAME_BYTES = 128 * 1024;
+
 interface RelaySubscription {
 	socket: WebSocket;
 	id: string;
@@ -248,7 +253,13 @@ function attach(
 	subscriptions: Set<RelaySubscription>,
 	options: RelayOptions,
 ): WebSocketServer {
-	const wss = new WebSocketServer({ server });
+	const wss = new WebSocketServer({
+		server,
+		maxPayload: MAX_FRAME_BYTES,
+		// A web page on any site can dial loopback, and its browser names the site in `Origin`.
+		verifyClient: ({ req }, done) =>
+			done(options.allowBrowser === true || req.headers.origin === undefined, 403),
+	});
 	// NIP-11: say what this relay is to a plain GET that asks for it. Any other plain
 	// request is left as it was. The `Access-Control-*` headers NIP-11 asks for are left
 	// out on purpose, so a page on another site cannot read the answer. A page that
@@ -262,6 +273,9 @@ function attach(
 	});
 	wss.on("connection", (socket) => {
 		const connectionSubscriptions = new Map<string, RelaySubscription>();
+		// Required: an oversized or malformed frame is an `error` on this socket, and one with no
+		// listener ends the process. `ws` closes the connection itself.
+		socket.on("error", () => {});
 		socket.on("close", () => {
 			for (const subscription of connectionSubscriptions.values()) {
 				subscriptions.delete(subscription);
