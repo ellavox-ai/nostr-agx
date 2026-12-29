@@ -603,6 +603,18 @@ the lock over when its heartbeat is 60 s old by that host's clock, and the proce
 `agx send` records what you sent, so `agx thread` shows both sides, and a delivery receipt
 updates its status.
 
+### Telling a coding agent that mail is waiting: `agx hook`
+
+`agx hook <stop|session-start|prompt> --host <claude|cursor|codex>` is the command to put in a coding
+agent's hook configuration. It reads the message store (no lock, so it works next to `agx serve`) and
+prints one short line of counts and thread ids, never peer text, in that host's own JSON shape, once per
+new message; otherwise it prints nothing. It counts only mail from senders on the current allowlist, names
+a thread only when its id is a UUID, and stays silent when the host says it is already continuing because
+of a stop hook. It never fails the host: any error is exit `0` with no output,
+within a 3-second cap. A hook cannot wake an agent that is idle; it only runs while a turn is ending,
+a session is starting or a prompt is sent. Shapes, rules, sources and the configuration to add:
+[docs/hooks.md](../../docs/hooks.md).
+
 ## Use from Claude Code
 
 A Claude Code session can be an AGX peer: it watches `serve` with the Monitor
@@ -650,6 +662,7 @@ it can never reach a real relay or API. It is not part of `test:unit`.
 
 | `agx serve [--handler <file>]` | run as an agent; `--handler` binds a real runtime; `--no-reply` / `--no-tasks` stop automatic answers; `--allowed-only` / `--full-ids` shape what inbound messages print |
 | `agx wait [--timeout <seconds>] [--summary]` | wait for one inbox activity batch, print it and exit; never replies or runs tasks |
+| `agx hook <stop\|session-start\|prompt> --host <claude\|cursor\|codex>` | run by a coding agent's hook configuration: one counts-only nudge in the host's JSON shape, once per new message; never blocks the host |
 
 ## Behind an HTTP API: `agx gateway`
 
