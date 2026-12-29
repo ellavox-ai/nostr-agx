@@ -16,6 +16,7 @@ import {
 	loadConfig,
 	migrateLegacyKeysNow,
 	rebindHint,
+	refusePathLikeProfileName,
 	refuseSecretKeyAsProfileName,
 	resolveProfileName,
 	saveConfig,
@@ -324,6 +325,7 @@ export async function configSetCommand(
 
 export function configUseCommand(profileName: string): void {
 	refuseSecretKeyAsProfileName(profileName, "argument");
+	refusePathLikeProfileName(profileName, "argument");
 	// The lock covers the read and the write, so a profile created or an allowlist changed by a
 	// command running at the same time is not dropped.
 	const created = withConfigLock(() => {
