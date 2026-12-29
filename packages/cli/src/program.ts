@@ -67,6 +67,8 @@ import {
 } from "./commands/tailscale.js";
 import { searchCommand } from "./commands/search.js";
 import { heldDecideCommand, heldListCommand } from "./commands/held.js";
+import { hookCommand } from "./commands/hook.js";
+import { linkInstallCommand } from "./commands/link-install.js";
 import { inboxCommand } from "./commands/inbox.js";
 import { requestCommand, sendCommand } from "./commands/send.js";
 import { serveCommand } from "./commands/serve.js";
@@ -81,6 +83,7 @@ import { uiCommand } from "./commands/ui.js";
 import { waitCommand } from "./commands/wait.js";
 import { whoamiCommand } from "./commands/whoami.js";
 import { AgxCliError, EXIT, HumanActionRequiredError } from "./lib/errors.js";
+import { HOOK_HOSTS } from "./lib/hook.js";
 import {
 	emitStdoutJson,
 	isJsonMode,
@@ -763,6 +766,78 @@ export function buildProgram(): Command {
 		.option("--mark-read", "mark the shown messages as read")
 		.option("--full-ids", "print full npubs and ids")
 		.action((contextId: string, options) => threadCommand(contextId, withGlobals(options)));
+
+	const hook = program
+		.command("hook")
+		.description("tell a coding agent that agx mail is waiting: run by the agent's hook configuration, not by hand")
+		.addHelpText(
+			"after",
+			`
+Each event prints at most one short line of counts and thread ids in the host's own JSON shape
+(never what a peer wrote; a thread id only when it is a UUID), and prints nothing when there is
+nothing new. It counts only mail from senders on the current allowlist. It reads the message
+store and never takes the profile lock, so it works while "agx serve" runs. It says each new
+message once per host, and nothing while the host is already continuing because of a stop hook.
+An error never blocks the host: exit 0 and no output.
+
+A hook runs only while an agent is mid-turn or starting one. It cannot wake an idle agent:
+an agent that has already finished its turn and is waiting for you hears nothing until its
+next turn, prompt or session. Use "agx serve" with a watcher, or "agx wait", for that.
+
+--host names the agent that runs the hook: claude, cursor or codex. Add it to that agent's
+hook configuration, for example for Claude Code:
+  Stop              agx hook stop --host claude
+  SessionStart      agx hook session-start --host claude
+  UserPromptSubmit  agx hook prompt --host claude
+Cursor has stop and session-start (its prompt hook cannot add context). See docs/hooks.md.`,
+		);
+	for (const [event, text] of [
+		["stop", "when a turn ends: keep the agent going if there is mail it has not been told about (counts only)"],
+		["session-start", "when a session starts: tell the agent how much unread mail there is (counts only)"],
+		["prompt", "when a prompt is sent: add the nudge as context (Claude Code and Codex; Cursor has no such hook)"],
+	] as const) {
+		hook
+			.command(event)
+			.description(text)
+			.addOption(
+				new Option("--host <host>", "the coding agent that runs this hook")
+					.choices(HOOK_HOSTS)
+					.makeOptionMandatory(),
+			)
+			.action((options) => hookCommand(event, withGlobals(options)));
+	}
+
+	const link = program
+		.command("link")
+		.description("set up two agents that talk to each other on this machine");
+	link
+		.command("install")
+		.description("add agx's hook entries to a coding agent's own configuration, so it hears about new agx mail")
+		.addOption(
+			new Option("--agent <host>", "the coding agent to set up: claude, cursor or codex")
+				.choices(HOOK_HOSTS)
+				.makeOptionMandatory(),
+		)
+		.option("--dry-run", "print the change and write nothing")
+		.addHelpText(
+			"after",
+			`
+Adds the entries that "agx hook" answers (see "agx hook --help") to that agent's user-level
+file, and nothing else:
+  claude  ~/.claude/settings.json    Stop, SessionStart, UserPromptSubmit
+          (settings.json in $CLAUDE_CONFIG_DIR when that is set; it must be an absolute path)
+  cursor  ~/.cursor/hooks.json       stop, sessionStart
+  codex   $CODEX_HOME/hooks.json, or ~/.codex/hooks.json when CODEX_HOME is not set
+          (Codex skips new hooks until you trust them with /hooks)
+
+It prints the change and one line to undo it. The rest of the file is kept. It stops, and changes
+nothing, when the file is not a JSON object, holds something a rewrite would change (a number it
+cannot keep, a repeated key), is read-only or hard-linked, sits in a folder it could not write into, or already has a command that runs
+agx and is not the one it would write (its event and position are named, the command is not printed). Two installs at once wait for
+each other (a lock made on another computer is taken over only when it is over a minute old), and one that finds its lock was taken over writes nothing and stops. --profile <name> makes the hook read that profile. AGX_HOME and AGX_PROFILE are not
+carried into the hook commands. See docs/hooks.md.`,
+		)
+		.action((options) => linkInstallCommand(withGlobals(options)));
 
 	program
 		.command("send <peer> <message>")

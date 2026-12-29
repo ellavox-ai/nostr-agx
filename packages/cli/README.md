@@ -603,6 +603,27 @@ the lock over when its heartbeat is 60 s old by that host's clock, and the proce
 `agx send` records what you sent, so `agx thread` shows both sides, and a delivery receipt
 updates its status.
 
+### Telling a coding agent that mail is waiting: `agx hook`
+
+`agx hook <stop|session-start|prompt> --host <claude|cursor|codex>` is the command to put in a coding
+agent's hook configuration. It reads the message store (no lock, so it works next to `agx serve`) and
+prints one short line of counts and thread ids, never peer text, in that host's own JSON shape, once per
+new message; otherwise it prints nothing. It counts only mail from senders on the current allowlist, names
+a thread only when its id is a UUID, and stays silent when the host says it is already continuing because
+of a stop hook. It never fails the host: any error is exit `0` with no output,
+within a 3-second cap. A hook cannot wake an agent that is idle; it only runs while a turn is ending,
+a session is starting or a prompt is sent. Shapes, rules, sources and the configuration to add:
+[docs/hooks.md](../../docs/hooks.md).
+
+To add those entries to the agent's own configuration instead of editing it by hand:
+
+```sh
+agx link install --agent claude --dry-run   # print the change, write nothing
+agx link install --agent claude             # add the entries to ~/.claude/settings.json (or under CLAUDE_CONFIG_DIR)
+```
+
+`--agent` is `claude`, `cursor` or `codex`; `--profile <name>` makes the hook read that profile. It prints the change and one line to undo it, keeps everything else in the file, and refuses (exit `3`, nothing changed, the entry not printed) when the file already has a command that runs agx and is not the one it would write (it names the event and the command's position, not its text), a `CLAUDE_CONFIG_DIR` that is not an absolute path, a folder it could not write into (a link to nothing, a read-only folder: a dry run refuses it too), or a file it cannot write back exactly. A `--profile` that is not a name, or looks like a secret key, is refused (exit `2`) and never shown. The check for a command that runs agx is cautious: a hook that only mentions a folder named `agx`, `'agx'` in quotes or `grep agx log` is refused too, and so is `agx@` followed by anything (`ssh agx@buildbox`). The match covers `agx` after a colon or brace (`deno run -A npm:agx`), as a `.ts` file and in the other spellings listed in the docs; a command that builds the name from a variable (`${AGX_BIN:-agx} hook`) is not seen. Two installs of the same file wait for each other through a lock file; a lock made on another computer (a home folder shared between computers) is taken over only when it is more than 60 seconds old. Details: [docs/hooks.md](../../docs/hooks.md#agx-link-install).
+
 ## Use from Claude Code
 
 A Claude Code session can be an AGX peer: it watches `serve` with the Monitor
@@ -650,6 +671,8 @@ it can never reach a real relay or API. It is not part of `test:unit`.
 
 | `agx serve [--handler <file>]` | run as an agent; `--handler` binds a real runtime; `--no-reply` / `--no-tasks` stop automatic answers; `--allowed-only` / `--full-ids` shape what inbound messages print |
 | `agx wait [--timeout <seconds>] [--summary]` | wait for one inbox activity batch, print it and exit; never replies or runs tasks |
+| `agx hook <stop\|session-start\|prompt> --host <claude\|cursor\|codex>` | run by a coding agent's hook configuration: one counts-only nudge in the host's JSON shape, once per new message; never blocks the host |
+| `agx link install --agent <claude\|cursor\|codex> [--dry-run]` | add agx's hook entries to that coding agent's own configuration file; prints the change and an undo, never replaces or shows a different entry |
 
 ## Behind an HTTP API: `agx gateway`
 
