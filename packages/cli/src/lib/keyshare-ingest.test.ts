@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { encodeRoomKey, generateRoomKey } from "@nostr-agx/buzz";
+import { MAX_FUTURE_SKEW_SEC } from "@nostr-agx/core";
 import { getProfile, updateProfile } from "./config.js";
 import { createIdentity, saveIdentity } from "./identity.js";
 import { ingestKeyShare } from "./keyshare-ingest.js";
@@ -126,5 +127,28 @@ describe("ingestKeyShare — rotation order", () => {
 		expect(ingest({ wrapId: "w10", at: 150 }).accepted).toBe("already-armed");
 		expect(getProfile("default").roomKeysSharedAt[ROOM]).toBe(150);
 		expect(ingest({ wrapId: "w11", at: 100 }).accepted).toBe("refused");
+	});
+
+	it("rejects a far-future mint time without blocking a later valid rotation", () => {
+		const now = Math.floor(Date.now() / 1000);
+		const previousShareAt = now - 60;
+		updateProfile("default", { roomKeysSharedAt: { [ROOM]: previousShareAt } });
+
+		const future = ingest({
+			key: KEY1,
+			wrapId: "future",
+			at: now + MAX_FUTURE_SKEW_SEC + 3600,
+		});
+		expect(future.accepted).toBe("refused");
+		expect(future.reason).toMatch(/mint time too far in the future/);
+		expect(seen.has("future")).toBe(true);
+		expect(getProfile("default").roomKeys[ROOM]).toBe(KEY0);
+		expect(getProfile("default").roomKeysSharedAt[ROOM]).toBe(previousShareAt);
+
+		expect(ingest({ key: KEY1, wrapId: "current", at: now }).accepted).toBe(
+			"imported",
+		);
+		expect(getProfile("default").roomKeys[ROOM]).toBe(KEY1);
+		expect(getProfile("default").roomKeysSharedAt[ROOM]).toBe(now);
 	});
 });
