@@ -11,7 +11,7 @@ import {
 	DEFAULT_CONTENT_TYPE,
 	type Task,
 } from "@nostr-agx/core";
-import { BuzzClient, postStatus, publishProfile, staffRoom, subscribeRoom } from "@nostr-agx/buzz";
+import { BuzzClient, publishProfile, staffRoom, subscribeRoom } from "@nostr-agx/buzz";
 import kleur from "kleur";
 import { effectiveProfile, resolveProfileName } from "../lib/config.js";
 import { getCredential } from "../lib/credentials.js";
@@ -27,7 +27,7 @@ import {
 import { heading, info, kv, notice, say, shortNpub, warn } from "../lib/output.js";
 import { profileDir } from "../lib/paths.js";
 import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
-import { RoomStatusReporter, roomFailureReason, shouldReactToRoomMessage } from "../lib/room-reporter.js";
+import { postRoomLine, RoomStatusReporter, roomFailureReason, shouldReactToRoomMessage } from "../lib/room-reporter.js";
 import { redactSecrets, rememberSecret } from "../lib/secrets.js";
 import {
 	ActivityHub,
@@ -999,7 +999,7 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 						// every other listening agent) will treat it as a prompt.
 						// Name-prefixed like every other room line, and no `task`
 						// tag (the app's thread drops those).
-						const posted = await postStatus(roomClient, {
+						const posted = await postRoomLine(roomClient, {
 							h: roomId,
 							text: displayName ? `${displayName}: ${text}` : text,
 							status: reply.status ?? "agent",
