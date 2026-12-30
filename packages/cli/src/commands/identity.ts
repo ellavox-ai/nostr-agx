@@ -20,7 +20,13 @@ import {
 } from "../lib/identity.js";
 import { heading, info, json, kv, ok, say, warn } from "../lib/output.js";
 import { HardLinksUnavailableError, identityPath, PrivateFileExistsError } from "../lib/paths.js";
-import { refuseSecretKey, toDisplayNpub, toHexPubkey } from "../lib/peer.js";
+import {
+	isOwnSecretKey,
+	refuseOwnSecretKey,
+	refuseSecretKey,
+	toDisplayNpub,
+	toHexPubkey,
+} from "../lib/peer.js";
 import { signNonceEvent } from "../lib/proof.js";
 import { readStdin } from "../lib/stdin.js";
 
@@ -219,7 +225,10 @@ export function identityAllowCommand(
 ): void {
 	const profileName = resolveProfileName(options.profile);
 	// Checked before anything is written, so a bad peer changes nothing.
-	const added = peers.map((peer) => toHexPubkey(peer, "peer"));
+	const added = peers.map((peer) => {
+		refuseOwnSecretKey(peer, profileName);
+		return toHexPubkey(peer, "peer");
+	});
 	// The list is extended as it is on disk when the config lock is held, not as it was read earlier.
 	updateProfile(profileName, (profile) => ({ allow: [...new Set([...profile.allow, ...added])] }));
 	for (const peer of peers) {
@@ -255,7 +264,12 @@ export function identityDenyCommand(
 		return { allow: profile.allow.filter((hex) => !remove.has(hex)) };
 	});
 	for (const peer of peers) {
-		ok(`Removed ${toDisplayNpub(peer)} from the allowlist.`);
+		// This profile's own secret key is taken off the list like any entry, but an npub of it would show it.
+		ok(
+			isOwnSecretKey(peer, profileName)
+				? "This profile's own secret key is off the allowlist (not shown here)."
+				: `Removed ${toDisplayNpub(peer)} from the allowlist.`,
+		);
 	}
 }
 

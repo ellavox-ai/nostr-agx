@@ -24,7 +24,7 @@ import {
 	say,
 	warn,
 } from "../lib/output.js";
-import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
+import { refuseOwnSecretKey, toDisplayNpub, toHexPubkey } from "../lib/peer.js";
 import { HANDSHAKE_TIMEOUT_MS, withHandshakeTimeout } from "../lib/transport.js";
 
 /**
@@ -172,6 +172,7 @@ export async function cardCommand(
 				"agx config set relays ws://127.0.0.1:7447\n  and run one with:  agx relay",
 		});
 	}
+	refuseOwnSecretKey(peer, profileName, "agent identity");
 	const pubkey = toHexPubkey(peer, "agent identity");
 
 	// Node 20 has no global WebSocket, so the connection is passed in.

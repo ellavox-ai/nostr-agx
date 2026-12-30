@@ -7,7 +7,7 @@ import { loadIdentity } from "../lib/identity.js";
 import { neutralizeControls } from "../lib/inbound-lines.js";
 import { fail, info, json, kv, ok, say, warn } from "../lib/output.js";
 import { profileDir } from "../lib/paths.js";
-import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
+import { refuseOwnSecretKey, toDisplayNpub, toHexPubkey } from "../lib/peer.js";
 import { redactSecrets, rememberSecret } from "../lib/secrets.js";
 import { connectRoomRelay } from "../lib/room-relay.js";
 import { ensureTaskRoom } from "./room.js";
@@ -42,6 +42,7 @@ export async function sendCommand(
 		// Relay-only commands do not require readable API credentials.
 	}
 	const identity = loadIdentity(profileName);
+	refuseOwnSecretKey(peer, profileName, "recipient");
 	const to = toHexPubkey(peer, "recipient");
 	const transport = await createTransport(
 		profile,
@@ -229,6 +230,7 @@ export async function requestCommand(
 	const profileName = resolveProfileName(options.profile);
 	const profile = effectiveProfile(profileName);
 	const identity = loadIdentity(profileName);
+	refuseOwnSecretKey(peer, profileName, "recipient");
 	const to = toHexPubkey(peer, "recipient");
 
 	let payload: unknown = {};

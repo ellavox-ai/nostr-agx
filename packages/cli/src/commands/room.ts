@@ -16,11 +16,11 @@ import { MAX_WRAP_BACKDATE_SEC, pollInbox, toNpub } from "@nostr-agx/nostr";
 import { resolveProfileName, updateProfile } from "../lib/config.js";
 import { AgxCliError, EXIT, usageError } from "../lib/errors.js";
 import { loadIdentity, loadIdentityFile } from "../lib/identity.js";
-import { connectRoomRelay, resolveRoomRelayUrl, resolveRoomSocket } from "../lib/room-relay.js";
+import { connectRoomRelay, refuseOwnRoomKeys, resolveRoomRelayUrl, resolveRoomSocket } from "../lib/room-relay.js";
 import { emitStdoutJson, info, isJsonMode, json, kv, notice, say, table, warn } from "../lib/output.js";
 import { profileDir } from "../lib/paths.js";
 import { effectiveProfile } from "../lib/config.js";
-import { toDisplayNpub, toHexPubkey } from "../lib/peer.js";
+import { isOwnRoomKey, refuseOwnRoomKey, refuseOwnSecretKey, toDisplayNpub, toHexPubkey } from "../lib/peer.js";
 import { rememberSecret } from "../lib/secrets.js";
 import { readStdin } from "../lib/stdin.js";
 import { createTransport, makeLogger } from "../lib/transport.js";
@@ -83,6 +83,7 @@ export async function roomCreateCommand(
 	const identity = loadIdentity(profileName);
 	const topic = options.topic ?? "general";
 	const name = options.name ?? `task:${taskId}:${topic}`;
+	for (const p of options.participant ?? []) refuseOwnSecretKey(p, profileName, "participant");
 	const participants = (options.participant ?? []).map((p) => toHexPubkey(p, "participant"));
 	const ttlSeconds = options.ttl === undefined ? undefined : Number.parseInt(options.ttl, 10);
 	if (ttlSeconds !== undefined && (!Number.isFinite(ttlSeconds) || ttlSeconds < 0)) {
@@ -146,6 +147,7 @@ export async function roomStaffCommand(
 ): Promise<void> {
 	const profileName = resolveProfileName(options.profile);
 	const identity = loadIdentity(profileName);
+	for (const p of participants) refuseOwnSecretKey(p, profileName, "participant");
 	const hexes = participants.map((p) => toHexPubkey(p, "participant"));
 	const store = new RoomStore(profileDir(profileName));
 	const record = store.byChannel(channelId);
@@ -207,6 +209,8 @@ export async function roomPostCommand(
 	assertNotTaskEnvelope(message);
 	const profileName = resolveProfileName(options.profile);
 	const identity = loadIdentity(profileName);
+	// Before an unknown room is recorded below; connectRoomRelay would only refuse after that.
+	refuseOwnRoomKeys(profileName, effectiveProfile(profileName), options.roomKey);
 	const store = new RoomStore(profileDir(profileName));
 	let record = store.byChannel(channelId);
 	if (!record) {
@@ -514,6 +518,7 @@ export async function roomShareCommand(
 	const profileName = resolveProfileName(options.profile);
 	const profile = effectiveProfile(profileName);
 	const identity = loadIdentity(profileName);
+	for (const r of recipients) refuseOwnSecretKey(r, profileName, "recipient");
 	const key = await resolveRoomKeyTextFor(profileName, channelId, options.keyStdin === true, "room share");
 	const store = new RoomStore(profileDir(profileName));
 	const record = store.byChannel(channelId);
@@ -589,6 +594,7 @@ export async function roomRotateCommand(
 	const profileName = resolveProfileName(options.profile);
 	const profile = effectiveProfile(profileName);
 	const identity = loadIdentity(profileName);
+	for (const r of recipientsArg) refuseOwnSecretKey(r, profileName, "recipient");
 	const store = new RoomStore(profileDir(profileName));
 	const record = store.byChannel(channelId);
 	if (!record) {
@@ -598,18 +604,24 @@ export async function roomRotateCommand(
 	// deployment-wide key (AGX_ROOM_KEY / the profile's roomKey) if the room
 	// has no entry of its own yet — the single-key deployment rotating into
 	// per-room keys.
+	const envRoomKey = process.env.AGX_ROOM_KEY?.trim() || undefined;
 	const oldKey = profile.roomKeys[channelId]
-		?? (process.env.AGX_ROOM_KEY?.trim() || undefined)
+		?? envRoomKey
 		?? profile.roomKey
 		?? undefined;
+	const oldKeySource = profile.roomKeys[channelId] != null
+		? "this room's roomKeys entry"
+		: envRoomKey !== undefined ? "AGX_ROOM_KEY" : "the profile's roomKey";
 	if (!oldKey) {
 		throw new AgxCliError(`No room key in the keyring for ${channelId}; nothing to rotate.`, {
 			exitCode: EXIT.config,
 			remediation: "Import one with: agx room receive   (or set it: agx config set roomKey <key>, then post once to arm the room)",
 		});
 	}
+	// The outgoing key is stored again below, as a retired one.
+	refuseOwnRoomKey(oldKey, profileName, oldKeySource);
 	const newKey = options.keyStdin === true
-		? await readRoomKeyFromStdin("room rotate")
+		? await readRoomKeyFromStdin(profileName, "room rotate")
 		: encodeRoomKey(generateRoomKey());
 	// The recipients must be named BEFORE anything changes: the command does
 	// not default to the recorded participants (RoomStore can add a member but
@@ -768,9 +780,17 @@ export async function roomReceiveCommand(options: RoomReceiveOptions): Promise<v
 		const refused: { from: string; reason: string }[] = [];
 		for (const event of events) {
 			// One throwaway decrypt per wrap; a non-share wrap is simply not ours.
-			const result = await receiveKeyShare({ signer: identity.signer, event, allowlist });
+			let result = await receiveKeyShare({ signer: identity.signer, event, allowlist });
 			if (result === null) {
 				continue;
+			}
+			// The key of a sender off the allowlist is not read above. Read it all the same: one holding this
+			// profile's own secret key must be said, and ingestKeyShare says it and drops the share.
+			if (result.kind === "refused" && result.from !== null && !allowlist.includes(result.from)) {
+				const read = await receiveKeyShare({ signer: identity.signer, event, allowlist: [result.from] });
+				if (read?.kind === "received" && isOwnRoomKey(encodeRoomKey(read.key), profileName)) {
+					result = read;
+				}
 			}
 			if (result.kind === "refused") {
 				seen.record(event.id);
@@ -834,7 +854,7 @@ async function resolveRoomKeyTextFor(
 	command: string,
 ): Promise<string> {
 	if (keyStdin) {
-		return readRoomKeyFromStdin(command);
+		return readRoomKeyFromStdin(profileName, command);
 	}
 	const profile = effectiveProfile(profileName);
 	const sources: [string, string | null | undefined][] = [
@@ -850,6 +870,7 @@ async function resolveRoomKeyTextFor(
 		if (text === "") {
 			continue; // an empty value falls through, as everywhere else
 		}
+		refuseOwnRoomKey(text, profileName, source);
 		rememberSecret(text);
 		return text;
 	}
@@ -861,7 +882,7 @@ async function resolveRoomKeyTextFor(
 
 /** Read a key from stdin — never argv. A bad key fails here with a message
  * that quotes nothing. */
-async function readRoomKeyFromStdin(command: string): Promise<string> {
+async function readRoomKeyFromStdin(profileName: string, command: string): Promise<string> {
 	const text = (await readStdin()).trim();
 	if (text === "") {
 		throw usageError(
@@ -878,6 +899,7 @@ async function readRoomKeyFromStdin(command: string): Promise<string> {
 			`(${error instanceof Error ? error.message : String(error)})`,
 		);
 	}
+	refuseOwnRoomKey(text, profileName, "--key-stdin");
 	rememberSecret(text);
 	return text;
 }
