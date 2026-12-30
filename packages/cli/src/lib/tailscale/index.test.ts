@@ -162,7 +162,7 @@ describe("controlUrlFor (a non-Tailscale control server)", () => {
 			},
 		});
 		expect(controlUrlFor("default", effectiveProfile("default"))).toBe(
-			"https://headscale.internal",
+			"https://headscale.internal/",
 		);
 	});
 
@@ -175,31 +175,64 @@ describe("controlUrlFor (a non-Tailscale control server)", () => {
 		});
 		process.env.AGX_TAILSCALE_CONTROL_URL = "https://env.example ";
 		expect(controlUrlFor("default", effectiveProfile("default"))).toBe(
-			"https://env.example",
+			"https://env.example/",
 		);
 	});
 
-	it("accepts https anywhere and http on loopback only", () => {
+	it("accepts https anywhere and http on the three loopback hosts only", () => {
 		for (const good of [
 			"https://headscale.internal:443",
 			"http://localhost:8080",
 			"http://127.0.0.1:8080",
 			"http://[::1]:8080",
-			"http://headscale.localhost",
 		]) {
-			expect(validateControlUrl(good, "test")).toBe(good);
+			expect(validateControlUrl(good, "test")).toBe(new URL(good).href);
 		}
 		for (const bad of [
 			"http://headscale.internal",
 			"http://192.168.1.10",
+			"http://headscale.localhost",
 			"ftp://headscale.internal",
 			"headscale.internal",
 			"not a url",
 		]) {
-			expect(() => validateControlUrl(bad, "test")).toThrow(
-				/https, or http on a loopback host|not a valid URL/,
-			);
+			let error: unknown;
+			try {
+				validateControlUrl(bad, "test");
+			} catch (caught) {
+				error = caught;
+			}
+			expect(error).toBeDefined();
+			expect(String(error)).not.toContain(bad);
 		}
+	});
+
+	it("rejects URL userinfo and fragments without including the value in errors", () => {
+		for (const bad of [
+			"https://alice:s3cret@headscale.internal",
+			"https://headscale.internal/#s3cret",
+			"https://@headscale.internal",
+			"https://headscale.internal/#",
+		]) {
+			let error: unknown;
+			try {
+				validateControlUrl(bad, "test");
+			} catch (caught) {
+				error = caught;
+			}
+			expect(error).toBeDefined();
+			expect(String(error)).not.toContain(bad);
+			expect(String(error)).toMatch(/credentials or a fragment/);
+		}
+	});
+
+	it("returns the normalized URL so numeric loopback forms cannot reach the launcher unchanged", () => {
+		expect(validateControlUrl("http://127.1:8080", "test")).toBe(
+			"http://127.0.0.1:8080/",
+		);
+		expect(validateControlUrl("http://0x7f.1:8080", "test")).toBe(
+			"http://127.0.0.1:8080/",
+		);
 	});
 
 	it("null for an empty or whitespace value, so '' clears a stored URL", () => {

@@ -451,9 +451,10 @@ export async function tailscaleEnableCommand(
 	const authMode: "key" | "oauth" = oauthRequested ? "oauth" : "key";
 	// Refuse a bad control URL before anything is stored or started. An empty
 	// value means "clear the stored one", so it needs no validation.
-	if (options.controlUrl) {
-		validateControlUrl(options.controlUrl, "--control-url");
-	}
+	const controlUrl =
+		options.controlUrl === undefined
+			? undefined
+			: validateControlUrl(options.controlUrl, "--control-url");
 
 	const next = updateProfile(profileName, (profile) => ({
 		tailscale: {
@@ -469,9 +470,7 @@ export async function tailscaleEnableCommand(
 					? profile.tailscale.stateDir
 					: options.stateDir || null,
 			controlUrl:
-				options.controlUrl === undefined
-					? profile.tailscale.controlUrl
-					: options.controlUrl || null,
+				controlUrl === undefined ? profile.tailscale.controlUrl : controlUrl,
 			ephemeral: profile.tailscale.ephemeral,
 			oauth: {
 				...profile.tailscale.oauth,

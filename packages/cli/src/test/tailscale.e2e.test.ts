@@ -789,7 +789,7 @@ describe.skipIf(!posix)("agx send through Tailscale (built CLI)", () => {
 			"--json",
 		);
 		expect(enable.code, `${enable.stdout}\n${enable.stderr}`).toBe(0);
-		expect(enable.stdout).toContain('"controlUrl": "https://headscale.internal"');
+		expect(enable.stdout).toContain('"controlUrl": "https://headscale.internal/"');
 
 		// `up` takes the key from AGX_TAILSCALE_AUTH_KEY and starts the launcher.
 		const run = await agx("tailscale", "up", "--json");
@@ -799,6 +799,6 @@ describe.skipIf(!posix)("agx send through Tailscale (built CLI)", () => {
 			.split("\n");
 		const flag = args.indexOf("--control-url");
 		expect(flag).toBeGreaterThanOrEqual(0);
-		expect(args[flag + 1]).toBe("https://headscale.internal");
+		expect(args[flag + 1]).toBe("https://headscale.internal/");
 	}, 20_000);
 });
