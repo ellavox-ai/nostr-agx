@@ -178,10 +178,9 @@ describe("agx login", () => {
 		expect(codeCall?.headers["content-type"]).toBe("application/json");
 		expect(codeCall?.body).toMatchObject({
 			client_id: "agx",
-			// Pinned as a literal, not against the fixture or the scope
-			// constants, so a change to what `agx login` asks for cannot slip
-			// through unnoticed (LOGIN-CONTRACT.md §1.1).
-			scope: "listings:read listings:write domains:read domains:write tailnets:mint",
+			// Ordinary login requests only the least-privilege core scopes;
+			// tailnets:mint is requested later only for the Ellaworx step-up.
+			scope: "listings:read listings:write domains:read domains:write",
 		});
 		for (const call of mock.calls("/api/auth/device/token")) {
 			expect(call.body).toEqual({

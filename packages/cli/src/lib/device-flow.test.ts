@@ -122,6 +122,7 @@ describe("requestDeviceCode", () => {
 	const request = {
 		clientId: "agx" as const,
 		scope: AGX_SCOPE_STRING,
+		allowScopeFallback: true,
 		hostLabel: "alices-mbp",
 	};
 
@@ -137,7 +138,12 @@ describe("requestDeviceCode", () => {
 	});
 
 	it("posts the LOGIN-CONTRACT.md §1.2 fields as JSON, without following redirects", async () => {
-		const h = harness([{ status: 200, body: CONTRACT.deviceCode.response }]);
+		const h = harness([
+			{
+				status: 200,
+				body: { ...CONTRACT.deviceCode.response, scope: AGX_SCOPE_STRING },
+			},
+		]);
 		const result = await requestDeviceCode(
 			BASE,
 			{ ...request, orgHint: "acme-robotics" },
@@ -164,7 +170,12 @@ describe("requestDeviceCode", () => {
 	});
 
 	it("sends the new-org prefill only with new_org", async () => {
-		const h = harness([{ status: 200, body: CONTRACT.deviceCode.response }]);
+		const h = harness([
+			{
+				status: 200,
+				body: { ...CONTRACT.deviceCode.response, scope: AGX_SCOPE_STRING },
+			},
+		]);
 		await requestDeviceCode(
 			BASE,
 			{ ...request, newOrg: true, newOrgName: "Acme", newOrgSlug: "acme" },
@@ -237,6 +248,18 @@ describe("requestDeviceCode", () => {
 		expect(h.requests[0]?.body).toMatchObject({ scope: `${AGX_SCOPE_STRING}` });
 		expect((h.requests[1]?.body as { scope: string }).scope).toBe(AGX_CORE_SCOPE_STRING);
 		expect(result.scope).toBe(AGX_CORE_SCOPE_STRING);
+	});
+
+	it("does not downgrade a tailnet-mint step-up when the server refuses its scope", async () => {
+		const h = harness([{ status: 400, body: { error: "invalid_scope" } }]);
+		await expect(
+			requestDeviceCode(
+				BASE,
+				{ ...request, allowScopeFallback: false },
+				h.deps,
+			),
+		).rejects.toThrow(/refused to start the login/);
+		expect(h.requests).toHaveLength(1);
 	});
 
 	it("does not retry a refusal that does not blame the scope", async () => {

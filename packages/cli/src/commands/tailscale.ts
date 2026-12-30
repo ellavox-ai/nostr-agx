@@ -1,26 +1,31 @@
 import { hostname } from "node:os";
 import {
+	DEFAULT_TAILSCALE_API_BASE_URL,
 	effectiveProfile,
 	getProfile,
 	resolveProfileName,
 	updateProfile,
 } from "../lib/config.js";
 import { getCredential } from "../lib/credentials.js";
+import { loginCommand } from "./login.js";
 import { authError, configError, remoteError, usageError } from "../lib/errors.js";
 import { heading, info, isJsonMode, json, kv, notice } from "../lib/output.js";
 import { readPromptLine, readSecretLine, stdinIsTTY } from "../lib/stdin.js";
 import {
 	displayTailscaleProxyUrl,
 	forgetTailscaleSecret,
+	loadTailscaleSecret,
 	saveTailscaleSecret,
 	startTailscaleForProfile,
 	tailscaleStatusForProfile,
 	type TailscaleStatusInfo,
 	validateControlUrl,
+	writeEllaworxCredentialSecretFirst,
 } from "../lib/tailscale/index.js";
 import {
 	createEllaworxTailnetCredential,
 	type EllaworxTailnet,
+	type EllaworxTailnetCredential,
 	listEllaworxTailnets,
 	TAILNETS_MINT_SCOPE,
 } from "../lib/tailscale/ellaworx.js";
@@ -244,11 +249,11 @@ async function chooseTailnet(
 }
 
 /**
- * `agx tailscale enable --ellaworx`: mint an OAuth client for the
- * organization's tailnet with the stored login key (LOGIN-CONTRACT.md
+ * `agx tailscale enable --ellaworx`: provision or reuse an OAuth client for
+ * the organization's tailnet with the stored login key (LOGIN-CONTRACT.md
  * §1.11), store it as this profile's OAuth configuration, and never print
- * the client secret. The login key must have the `tailnets:mint` scope,
- * which only a fresh `agx login` on a server that grants it carries.
+ * the client secret. Ordinary login is core-scoped; when needed this command
+ * requests `tailnets:mint` through a same-organization step-up login.
  */
 async function enableViaEllaworx(
 	profileName: string,
@@ -257,19 +262,39 @@ async function enableViaEllaworx(
 	// A config.json that cannot be read stops the command here, before anything
 	// is minted. The copy that is changed is read later, under the lock.
 	getProfile(profileName);
-	const entry = getCredential(profileName);
+	let entry = getCredential(profileName);
 	if (!entry) {
 		throw authError(
 			`Profile "${profileName}" has no stored login, and --ellaworx mints the tailnet credential with it.`,
 			"agx login",
 		);
 	}
-	const scopes = entry.scopes;
-	if (scopes !== null && !scopes.includes(TAILNETS_MINT_SCOPE)) {
-		throw authError(
-			`The stored login for profile "${profileName}" does not have the \`${TAILNETS_MINT_SCOPE}\` scope (it has ${scopes.length > 0 ? scopes.join(", ") : "none"}).`,
-			"Log in again for a key that can mint tailnet credentials:\n    agx login --force",
-		);
+	if (
+		entry.scopes !== null &&
+		!entry.scopes.includes(TAILNETS_MINT_SCOPE)
+	) {
+		if (!entry.organization?.id || !entry.organization.slug) {
+			throw authError(
+				`The stored login for profile "${profileName}" does not identify an organization for a safe permission step-up.`,
+				"Run `agx login` for the intended organization, then retry `agx tailscale enable --ellaworx`.",
+			);
+		}
+		await loginCommand({
+			profile: profileName,
+			apiBaseUrl: entry.apiBaseUrl,
+			org: entry.organization?.slug,
+			requiredScope: TAILNETS_MINT_SCOPE,
+			requiredOrganizationId: entry.organization.id,
+			suppressResult: true,
+		});
+		const upgraded = getCredential(profileName);
+		if (!upgraded || !upgraded.scopes?.includes(TAILNETS_MINT_SCOPE)) {
+			throw authError(
+				`The step-up login for profile "${profileName}" did not grant the \`${TAILNETS_MINT_SCOPE}\` scope.`,
+				"Retry `agx tailscale enable --ellaworx` and approve the requested permission.",
+			);
+		}
+		entry = upgraded;
 	}
 
 	// The key goes to the origin it was issued for, never to whatever the
@@ -282,53 +307,131 @@ async function enableViaEllaworx(
 			"An organization admin assigns one in the Ellaworx console; then re-run:\n    agx tailscale enable --ellaworx",
 		);
 	}
+	const profileBefore = getProfile(profileName);
+	const secretBefore = loadTailscaleSecret(profileName);
 	const selected = await chooseTailnet(tailnets, options.tailnet);
-	const credential = await createEllaworxTailnetCredential(target, {
-		tailnet: selected.tailnet,
-		hostLabel: hostname(),
-	});
+	const oauth = profileBefore.tailscale.oauth;
+	const storedEllaworx = secretBefore.ellaworxCredential;
+	const hasExistingOAuthClient = Boolean(
+		oauth.clientId || secretBefore.oauthClientSecret,
+	);
+	if (storedEllaworx && !hasExistingOAuthClient) {
+		throw configError(
+			`Profile "${profileName}" has a record of an earlier Ellaworx credential but its client details are missing; refusing to mint a replacement that cannot be revoked here.`,
+			"Restore the previous client details or use a new profile.",
+		);
+	}
+	if (
+		hasExistingOAuthClient &&
+		(!oauth.clientId || !secretBefore.oauthClientSecret)
+	) {
+		throw configError(
+			`Profile "${profileName}" has an existing Tailscale OAuth client without its complete local credentials; refusing to mint a replacement that cannot be revoked here.`,
+			"Restore the missing client secret or use a new profile.",
+		);
+	}
+	if (
+		storedEllaworx &&
+		(storedEllaworx.loginApiBaseUrl !== entry.apiBaseUrl ||
+			storedEllaworx.organizationId !== (entry.organization?.id ?? null))
+	) {
+		throw configError(
+			`Profile "${profileName}" has an Ellaworx OAuth client from a different login origin or organization; refusing to mint a replacement that cannot be revoked here.`,
+			"Use a separate profile or revoke the previous credential in the Tailscale administration console.",
+		);
+	}
+	if (
+		hasExistingOAuthClient &&
+		(oauth.tailnet !== selected.tailnet ||
+			(storedEllaworx && storedEllaworx.tailnet !== selected.tailnet))
+	) {
+		throw configError(
+			`Profile "${profileName}" already has an OAuth client for a different tailnet; refusing to leave it orphaned by minting a replacement.`,
+			"Use a separate profile for another tailnet or revoke the existing credential in the Tailscale administration console.",
+		);
+	}
+	let credential: EllaworxTailnetCredential;
+	if (hasExistingOAuthClient) {
+		credential = {
+			name: null,
+			clientId: oauth.clientId!,
+			clientSecret: secretBefore.oauthClientSecret!,
+			tokenUrl: oauth.tokenUrl,
+			tokenAuth: oauth.tokenAuth,
+			tailnet: oauth.tailnet,
+			apiBaseUrl: storedEllaworx
+				? storedEllaworx.apiBaseUrl
+				: oauth.apiBaseUrl,
+		};
+	} else {
+		credential = await createEllaworxTailnetCredential(target, {
+			tailnet: selected.tailnet,
+			hostLabel: hostname(),
+		});
+	}
 
 	let clearedControlUrl: string | null = null;
-	const next = updateProfile(profileName, (profile) => {
-		clearedControlUrl = profile.tailscale.controlUrl;
-		return {
-			tailscale: {
-				...profile.tailscale,
-				enabled: true,
-				authMode: "oauth",
-				hostname:
-					options.hostname === undefined
-						? profile.tailscale.hostname
-						: options.hostname || null,
-				stateDir:
-					options.stateDir === undefined
-						? profile.tailscale.stateDir
-						: options.stateDir || null,
-				ephemeral: profile.tailscale.ephemeral,
-				// The minted credential is for Tailscale's control plane, so a control
-				// server stored earlier (a Headscale, say) must not be kept: the node
-				// would try to join it with the Ellaworx-minted key.
-				controlUrl: null,
-				oauth: {
-					...profile.tailscale.oauth,
-					tokenUrl: credential.tokenUrl,
-					tokenAuth: credential.tokenAuth ?? profile.tailscale.oauth.tokenAuth,
-					clientId: credential.clientId,
-					tailnet: credential.tailnet,
-					apiBaseUrl: credential.apiBaseUrl ?? profile.tailscale.oauth.apiBaseUrl,
+	const rollbackSecret = writeEllaworxCredentialSecretFirst(
+		profileName,
+		credential.clientSecret,
+		{
+			loginApiBaseUrl: entry.apiBaseUrl,
+			organizationId: entry.organization?.id ?? null,
+			tailnet: credential.tailnet,
+			apiBaseUrl: credential.apiBaseUrl,
+		},
+	);
+	let next: ReturnType<typeof updateProfile>;
+	try {
+		next = updateProfile(profileName, (profile) => {
+			clearedControlUrl = profile.tailscale.controlUrl;
+			return {
+				tailscale: {
+					...profile.tailscale,
+					enabled: true,
+					authMode: "oauth",
+					hostname:
+						options.hostname === undefined
+							? profile.tailscale.hostname
+							: options.hostname || null,
+					stateDir:
+						options.stateDir === undefined
+							? profile.tailscale.stateDir
+							: options.stateDir || null,
+					ephemeral: profile.tailscale.ephemeral,
+					// The minted credential is for Tailscale's control plane, so a control
+					// server stored earlier (a Headscale, say) must not be kept.
+					controlUrl: null,
+					oauth: {
+						...profile.tailscale.oauth,
+						tokenUrl: credential.tokenUrl,
+						tokenAuth:
+							credential.tokenAuth ?? profile.tailscale.oauth.tokenAuth,
+						clientId: credential.clientId,
+						tailnet: credential.tailnet,
+						apiBaseUrl:
+							credential.apiBaseUrl ?? DEFAULT_TAILSCALE_API_BASE_URL,
+					},
 				},
-			},
-		};
-	});
-	// The secret goes into profiles/<name>/tailscale.json (mode 0600), never
-	// into config.json, and is never printed.
-	saveTailscaleSecret(profileName, { oauthClientSecret: credential.clientSecret });
+			};
+		});
+	} catch (error) {
+		try {
+			rollbackSecret();
+		} catch {
+			throw configError(
+				`Could not update profile "${profileName}", and could not restore its previous Tailscale secret file.`,
+				"Check the profile files and permissions before retrying.",
+			);
+		}
+		throw error;
+	}
 
 	const status = tailscaleStatusForProfile(profileName, next);
 	heading("agx tailscale enable (Ellaworx)");
 	kv("profile", profileName);
 	kv("enabled", "yes (opt-in)");
-	kv("auth", "OAuth service (minted by Ellaworx)");
+	kv("auth", "OAuth service (Ellaworx)");
 	kv("tailnet", credential.tailnet);
 	kv("client id", credential.clientId);
 	if (credential.name) {

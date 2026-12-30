@@ -38,11 +38,9 @@ export const AGX_CORE_SCOPES = [
 	"domains:read",
 	"domains:write",
 ] as const;
-/** The extra scope `agx tailscale enable --ellaworx` needs (LOGIN-CONTRACT.md
- * §1.11). A server that predates it refuses the extended request — per the
- * contract with 400 `invalid_scope`, and the index answers exactly that — and
- * agx then retries the code request without it, so logins keep working
- * everywhere (§1.2). */
+/** The extra scope requested only by the `--ellaworx` step-up (LOGIN-CONTRACT.md
+ * §1.11). A refused step-up must not silently downgrade or replace the current
+ * core-scoped login. */
 export const TAILNETS_MINT_SCOPE = "tailnets:mint";
 /** Canonical order (LOGIN-CONTRACT.md §1.1). */
 export const AGX_SCOPES = [...AGX_CORE_SCOPES, TAILNETS_MINT_SCOPE] as const;
@@ -58,6 +56,8 @@ const DEFAULT_INTERVAL_SECONDS = 5;
 export interface DeviceCodeRequest {
 	clientId: typeof AGX_CLIENT_ID;
 	scope: string;
+	/** Do not silently downgrade an authorization step-up to core scopes. */
+	allowScopeFallback?: boolean;
 	hostLabel: string;
 	orgHint?: string | null;
 	newOrg?: boolean;
@@ -286,12 +286,9 @@ export function retryAfterSeconds(
 		: null;
 }
 
-/** Does this answer refuse the request because of its scope? The contract
- * names 400 `invalid_scope` (LOGIN-CONTRACT.md §1.2) and the index answers
- * exactly that; anything else that blames the scope — a non-standard error
- * code, another 4xx status, or an error description that names a scope —
- * means the same thing, and one such server must not break every login.
- * Non-JSON answers and non-4xx statuses blame nothing. */
+/** Does this answer refuse the request because of its scope? Non-JSON answers
+ * and non-4xx statuses blame nothing. Callers may opt into retrying with core
+ * scopes; permission step-ups must not downgrade. */
 function scopeRefusal(response: RawResponse): boolean {
 	if (response.status < 400 || response.status > 499) {
 		return false;
@@ -320,14 +317,9 @@ export async function requestDeviceCode(
 	const deps = resolveDeps(partialDeps);
 
 	const host = new URL(base).host;
-	// A server that predates `tailnets:mint` refuses the extended request
-	// (LOGIN-CONTRACT.md §1.2). The contract calls it 400 `invalid_scope`, and
-	// the index answers exactly that, but any refusal that blames the scope
-	// means the same: retry once without it, so a server's non-standard shape
-	// (another status, another error code, a description naming the scope)
-	// cannot fail every login. A refusal that does not blame the scope —
-	// an unknown client, a bad org hint — is an error as before (§1.2), and
-	// one that names the scopes agx always asks for ends the run too.
+	// Scope fallback is only for callers that explicitly permit it. The
+	// Ellaworx step-up disables fallback: a smaller-scope replacement would
+	// fail the feature and could revoke the current login.
 	let scope = request.scope;
 	let response: RawResponse;
 	for (;;) {
@@ -347,6 +339,7 @@ export async function requestDeviceCode(
 			);
 		}
 		if (
+			request.allowScopeFallback === true &&
 			scope.split(/\s+/).includes(TAILNETS_MINT_SCOPE) &&
 			scopeRefusal(response)
 		) {

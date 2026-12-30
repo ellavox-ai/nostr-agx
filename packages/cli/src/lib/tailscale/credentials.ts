@@ -13,7 +13,8 @@ import {
  * profile's identity:
  *
  *   { "version": 1, "authKey": "tskey-…" | null,
- *     "oauthClientSecret": "…" | null, "updatedAt": "…" }
+ *     "oauthClientSecret": "…" | null, "ellaworxCredential": … | null,
+ *     "updatedAt": "…" }
  *
  * Both values are bearer secrets. `agx tailscale status` never prints them.
  */
@@ -22,15 +23,28 @@ const tailscaleSecretSchema = z.object({
 	version: z.literal(1),
 	authKey: z.string().nullable().default(null),
 	oauthClientSecret: z.string().nullable().default(null),
+	ellaworxCredential: z
+		.object({
+			loginApiBaseUrl: z.string(),
+			organizationId: z.string().nullable(),
+			tailnet: z.string(),
+			apiBaseUrl: z.string().nullable(),
+		})
+		.nullable()
+		.default(null),
 	updatedAt: z.string(),
 });
 
 export type TailscaleSecret = z.infer<typeof tailscaleSecretSchema>;
+export type EllaworxCredentialContext = NonNullable<
+	TailscaleSecret["ellaworxCredential"]
+>;
 
 const EMPTY: TailscaleSecret = {
 	version: 1,
 	authKey: null,
 	oauthClientSecret: null,
+	ellaworxCredential: null,
 	updatedAt: new Date(0).toISOString(),
 };
 
@@ -70,7 +84,12 @@ export function loadTailscaleSecret(profile: string): TailscaleSecret {
 
 export function saveTailscaleSecret(
 	profile: string,
-	patch: Partial<Pick<TailscaleSecret, "authKey" | "oauthClientSecret">>,
+	patch: Partial<
+		Pick<
+			TailscaleSecret,
+			"authKey" | "oauthClientSecret" | "ellaworxCredential"
+		>
+	>,
 ): TailscaleSecret {
 	const previous = loadTailscaleSecret(profile);
 	const next: TailscaleSecret = {
@@ -81,6 +100,30 @@ export function saveTailscaleSecret(
 	};
 	writePrivateJson(tailscaleSecretsPath(profile), next);
 	return next;
+}
+
+/** Write the Ellaworx secret before publishing its client id/config. The
+ * returned rollback restores the previous secret file if the config write
+ * fails, so a profile can never point at an unstored client secret. */
+export function writeEllaworxCredentialSecretFirst(
+	profile: string,
+	clientSecret: string,
+	context: EllaworxCredentialContext,
+): () => void {
+	const path = tailscaleSecretsPath(profile);
+	const existed = existsSync(path);
+	const previous = loadTailscaleSecret(profile);
+	saveTailscaleSecret(profile, {
+		oauthClientSecret: clientSecret,
+		ellaworxCredential: context,
+	});
+	return () => {
+		if (existed) {
+			writePrivateJson(path, previous);
+		} else {
+			removePrivateFile(path);
+		}
+	};
 }
 
 /** Remove the profile's Tailscale secrets. Returns whether a file was there. */

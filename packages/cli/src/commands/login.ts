@@ -24,13 +24,16 @@ import {
 } from "../lib/credentials.js";
 import {
 	AGX_CLIENT_ID,
+	AGX_CORE_SCOPE_STRING,
 	AGX_SCOPE_STRING,
+	TAILNETS_MINT_SCOPE,
 	inspectLock,
 	type LockInfo,
 	type LoginRequest,
 	loadPendingLogin,
 	type PendingLogin,
 	type PollOutcome,
+	type DeviceTokenSuccess,
 	pollDeviceToken,
 	removePendingLogin,
 	requestDeviceCode,
@@ -82,6 +85,12 @@ export interface LoginOptions {
 	/** `false` under `--no-wait`. */
 	wait?: boolean;
 	force?: boolean;
+	/** Internal: require a feature-specific scope through step-up login. */
+	requiredScope?: string;
+	/** Internal: a step-up must not move this profile to another organization. */
+	requiredOrganizationId?: string;
+	/** Internal: avoid emitting a second success document from a parent command. */
+	suppressResult?: boolean;
 }
 
 /** What `agx login --json` prints on success (LOGIN-CONTRACT.md §1.8). Never
@@ -391,10 +400,14 @@ function reportFinished(
 					? requestedOrg
 					: null,
 		}),
+		options,
 	);
 }
 
-function report(result: LoginResult): void {
+function report(result: LoginResult, options?: LoginOptions): void {
+	if (options?.suppressResult) {
+		return;
+	}
 	const who = result.user?.email ?? result.user?.id ?? "this account";
 	const org = result.organization?.slug ?? "—";
 	const scopes = result.scopes.length > 0 ? result.scopes.join(", ") : "—";
@@ -475,6 +488,36 @@ async function revokeReplacedKey(old: CredentialEntry): Promise<void> {
 	}
 }
 
+/** A step-up key approved for the wrong organization is never stored. Revoke
+ * the newly minted key too, so refusing the org change does not leave a
+ * discarded credential behind on the server. */
+async function revokeUnstoredStepUpKey(
+	base: string,
+	token: DeviceTokenSuccess,
+): Promise<void> {
+	rememberSecret(token.access_token);
+	const origin = originOf(base);
+	if (!origin) {
+		notice(
+			`Could not revoke an unstored step-up key (${token.api_key_id}); revoke it in Settings → API keys.`,
+		);
+		return;
+	}
+	try {
+		const client = createApiClient(
+			{ baseUrl: origin, apiKey: token.access_token },
+			{ timeoutMs: BEST_EFFORT_RPC_TIMEOUT_MS },
+		);
+		await client.prm.apiKeys.delete({ apiKeyId: token.api_key_id });
+	} catch (error) {
+		if (!isKeyRejected(error)) {
+			notice(
+				`Could not revoke an unstored step-up key (${token.api_key_id}); revoke it in Settings → API keys.`,
+			);
+		}
+	}
+}
+
 function validateFlags(options: LoginOptions): void {
 	if (options.org && options.newOrg) {
 		throw usageError(
@@ -518,6 +561,9 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
 		existing &&
 		existing.source === "login" &&
 		!options.force &&
+		(!options.requiredScope ||
+			existing.scopes === null ||
+			existing.scopes.includes(options.requiredScope)) &&
 		!wantsOtherOrg &&
 		sameOrigin(existing.apiBaseUrl, base) &&
 		!isExpired(existing, rt.now())
@@ -531,7 +577,7 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
 			if (principal.user?.emailMasked && result.user) {
 				result.user.email = principal.user.emailMasked;
 			}
-			report(result);
+			report(result, options);
 			return;
 		}
 	}
@@ -543,11 +589,15 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
 		newOrgName: options.orgName ?? null,
 		newOrgSlug: options.orgSlug ?? null,
 	};
+	const requestedScope = options.requiredScope === TAILNETS_MINT_SCOPE
+		? AGX_SCOPE_STRING
+		: AGX_CORE_SCOPE_STRING;
 	let pending = loadPendingLogin(profileName);
 	let resumed = false;
 	const sameCode =
 		pending !== null &&
 		pending.apiBaseUrl === base &&
+		pending.scope === requestedScope &&
 		sameRequest(pending.request, request);
 	/** How long ago this request's pending code expired: negative while it is
 	 * live, NaN when there is none (or its date is unreadable). */
@@ -580,13 +630,24 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
 		pending = {
 			...(await requestDeviceCode(base, {
 				clientId: AGX_CLIENT_ID,
-				scope: AGX_SCOPE_STRING,
+				scope: requestedScope,
+				allowScopeFallback: options.requiredScope === undefined,
 				hostLabel: hostname(),
 				...request,
 			})),
 			replacesApiKeyId:
 				existing?.source === "login" ? existing.apiKeyId : null,
 		};
+		if (
+			options.requiredScope &&
+			!pending.scope.split(/\s+/).includes(options.requiredScope)
+		) {
+			removePendingLogin(profileName);
+			throw authError(
+				`The login server did not grant the required \`${options.requiredScope}\` scope.`,
+				"Use a server that supports scoped step-up login, then retry the command.",
+			);
+		}
 		savePendingLogin(profileName, pending);
 	}
 
@@ -684,6 +745,28 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
 
 	// 7. Store the key, point the profile at this server and org, clean up.
 	const { token } = outcome;
+	if (
+		options.requiredOrganizationId &&
+		token.organization.id !== options.requiredOrganizationId
+	) {
+		await revokeUnstoredStepUpKey(base, token);
+		removePendingLogin(profileName);
+		throw authError(
+			"The step-up login was approved for a different organization; the previous login remains active.",
+			"Retry the step-up and approve it for the organization already linked to this profile.",
+		);
+	}
+	if (
+		options.requiredScope &&
+		!(token.scope ?? "").split(/\s+/).includes(options.requiredScope)
+	) {
+		await revokeUnstoredStepUpKey(base, token);
+		removePendingLogin(profileName);
+		throw authError(
+			`The approved login did not include the required \`${options.requiredScope}\` scope; the previous login remains active.`,
+			"Approve the step-up request with the requested permission, then retry the command.",
+		);
+	}
 	rememberSecret(token.access_token);
 	const now = rt.now();
 	const entry: CredentialEntry = {
@@ -744,6 +827,7 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
 			alreadyLoggedIn: false,
 			requestedOrg: differs ? requestedOrg : null,
 		}),
+		options,
 	);
 	if (replaced && replaced.source === "login") {
 		await revokeReplacedKey(replaced);

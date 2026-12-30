@@ -326,15 +326,21 @@ agx tailscale up
 
 `--ellaworx` lists the tailnet assignments of your organization
 (`tailnets.list`), asks which one to join if there is more than one (pick with
-`--tailnet <name>` when scripting), mints the OAuth client with the stored
-login key (`tailnetCredentials.create`), and stores the client id in the
-profile and the client secret in `tailscale.json` (mode `0600`) — the same
-place `agx tailscale status` reads, and never printed. `agx tailscale up`
-then joins the tailnet through the broker as above.
+`--tailnet <name>` when scripting), then mints a client (`tailnetCredentials.create`)
+and stores its id in the profile and secret in `tailscale.json` (mode `0600`).
+If the profile already has a client for that tailnet, the command reuses it
+instead of minting another. Since the API does not currently revoke clients,
+using a different tailnet in the same profile is refused; use another profile
+or revoke the old client in Tailscale administration first.
 
-- The login key needs the `tailnets:mint` scope, which `agx login` requests.
-  If an older login lacks it (or the server predates the scope), the command
-  exits 4 and says to re-run `agx login`.
+- Ordinary `agx login` keys have only the four core scopes. When Ellaworx
+  Tailscale needs `tailnets:mint`, the command starts a step-up login for the
+  same organization. If the server refuses that scope, the existing login is
+  kept.
+- The server-returned OAuth token and API base URLs must be HTTPS and contain
+  no credentials or fragments. A `null` API base resets to Tailscale's default.
+- The client secret is written before profile config; if the config update
+  fails, agx restores the prior secret file.
 - An organization with no tailnet assigned exits 6; an org admin assigns one
   in the Ellaworx console.
 - The credential is named `agx:<host>` on the server, so it is easy to find

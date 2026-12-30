@@ -28,6 +28,8 @@ export {
 	forgetTailscaleSecret,
 	loadTailscaleSecret,
 	saveTailscaleSecret,
+	writeEllaworxCredentialSecretFirst,
+	type EllaworxCredentialContext,
 	type TailscaleSecret,
 } from "./credentials.js";
 
