@@ -1,3 +1,4 @@
+import { MAX_FUTURE_SKEW_SEC } from "@nostr-agx/core";
 import { effectiveProfile, updateProfile } from "./config.js";
 import { profileDir } from "./paths.js";
 import { rememberSecret } from "./secrets.js";
@@ -72,6 +73,14 @@ export function ingestKeyShare(share: KeyShareIngest, options: KeyShareIngestOpt
 	if (!options.allowlist.includes(share.from)) {
 		return drop(
 			`key share from a peer not on this profile's allowlist (${share.from.slice(0, 8)}…) — dropped, never stored`,
+		);
+	}
+	if (
+		share.at !== undefined &&
+		share.at > Math.floor(Date.now() / 1000) + MAX_FUTURE_SKEW_SEC
+	) {
+		return drop(
+			`key share for room ${share.room.slice(0, 8)} has a mint time too far in the future — dropped`,
 		);
 	}
 	const profile = effectiveProfile(options.profileName);
