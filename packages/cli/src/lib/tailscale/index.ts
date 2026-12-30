@@ -162,17 +162,15 @@ function isLoopbackHost(host: string): boolean {
 	return (
 		host === "localhost" ||
 		host === "127.0.0.1" ||
-		host === "[::1]" ||
-		host === "::1" ||
-		host.endsWith(".localhost")
+		host === "[::1]"
 	);
 }
 
 /**
  * Validate a control server URL: `https:` anywhere, `http:` on loopback only.
- * Returns the URL trimmed, or null for an empty value (nothing configured).
- * A malformed or non-https URL is a configuration error naming where the
- * value came from.
+ * Returns the WHATWG-normalized URL, or null for an empty value (nothing
+ * configured). A malformed or non-https URL is a configuration error naming
+ * where the value came from; the value itself is never included in the error.
  */
 export function validateControlUrl(
 	value: unknown,
@@ -187,18 +185,33 @@ export function validateControlUrl(
 		parsed = new URL(trimmed);
 	} catch {
 		throw configError(
-			`${source} is not a valid URL: ${trimmed.slice(0, 100)}.`,
+			`${source} is not a valid URL.`,
 			"Use the control server's base URL, for example:\n    agx tailscale enable --control-url https://headscale.internal:443",
 		);
 	}
+	const rawAuthority = trimmed
+		.replace(/^[a-z][a-z\d+.-]*:/i, "")
+		.replace(/^[\\/]+/, "")
+		.split(/[\\/?#]/, 1)[0]!;
+	if (
+		parsed.username !== "" ||
+		parsed.password !== "" ||
+		rawAuthority.includes("@") ||
+		trimmed.includes("#")
+	) {
+		throw configError(
+			`${source} must not include credentials or a fragment.`,
+			"Use a control server base URL without user information or a fragment.",
+		);
+	}
 	if (parsed.protocol === "https:") {
-		return trimmed;
+		return parsed.href;
 	}
 	if (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname)) {
-		return trimmed;
+		return parsed.href;
 	}
 	throw configError(
-		`${source} must be https, or http on a loopback host (localhost, 127.0.0.1, ::1) — not ${parsed.protocol}//${parsed.hostname}.`,
+		`${source} must be https, or http on a loopback host (localhost, 127.0.0.1, ::1).`,
 		"A control URL carries this node's identity; it must not cross a real network unencrypted. Put TLS in front of the control server and use https.",
 	);
 }

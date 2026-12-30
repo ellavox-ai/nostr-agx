@@ -2358,10 +2358,6 @@ const KNOWN_LEAKS: readonly KnownLeak[] = [
 	{ command: "tailscale disable", slot: "--profile", forms: ELSEWHERE, channels: ["file-content", "json-stdout", "stdout"], reason: WHY.profileName },
 	{ command: "tailscale disable", slot: "<extra argument>", forms: ELSEWHERE, channels: ["json-stderr", "stderr"], reason: WHY.tooMany },
 	{ command: "tailscale disable", slot: "<unknown option>", forms: ["escaped"], channels: ["json-stderr", "stderr"], reason: WHY.parserEscaped },
-	// B-149: `tailscale enable --control-url` is quoted back on stderr.
-	{ command: "tailscale enable", slot: "--control-url", forms: ["nsec", "ncryptsec", "sentence", "NSEC"], channels: ["json-stderr", "stderr"], reason: WHY.unchecked },
-	{ command: "tailscale enable", slot: "--control-url", forms: OWN, channels: ["json-stderr", "stderr"], reason: WHY.ownHex },
-	{ command: "tailscale enable", slot: "--control-url", forms: ["escaped"], channels: ["json-stderr", "stderr"], reason: WHY.escaped },
 	{ command: "tailscale enable", slot: "--hostname", forms: SHAPED, channels: ["file-content", "json-stdout", "stdout"], reason: WHY.unchecked },
 	{ command: "tailscale enable", slot: "--hostname", forms: OWN, channels: ["file-content", "json-stdout", "stdout"], reason: WHY.ownHex },
 	{ command: "tailscale enable", slot: "--hostname", forms: ["escaped"], channels: ["file-content", "json-stdout", "stdout"], reason: WHY.escaped },

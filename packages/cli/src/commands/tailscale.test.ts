@@ -194,11 +194,11 @@ describe("agx tailscale control server (Headscale and friends)", () => {
 			),
 		);
 		expect(run.code, run.stderr).toBe(0);
-		expect(getProfile("default").tailscale.controlUrl).toBe(CONTROL);
+		expect(getProfile("default").tailscale.controlUrl).toBe(`${CONTROL}/`);
 		expect(calls).toHaveLength(1);
-		expect(calls[0].options.controlUrl).toBe(CONTROL);
+		expect(calls[0].options.controlUrl).toBe(`${CONTROL}/`);
 		expect(jsonDocuments(run.stdout).at(-1)).toMatchObject({
-			controlUrl: CONTROL,
+			controlUrl: `${CONTROL}/`,
 		});
 	});
 
@@ -218,7 +218,7 @@ describe("agx tailscale control server (Headscale and friends)", () => {
 		await withStdin(KEY, () =>
 			agx("tailscale", "enable", "--auth-key-stdin", "--control-url", "http://127.0.0.1:8080", "--no-up"),
 		);
-		expect(getProfile("default").tailscale.controlUrl).toBe("http://127.0.0.1:8080");
+		expect(getProfile("default").tailscale.controlUrl).toBe("http://127.0.0.1:8080/");
 
 		const plainHttp = await withStdin(KEY, () =>
 			agx("tailscale", "enable", "--auth-key-stdin", "--control-url", "http://headscale.internal", "--no-up"),
@@ -226,13 +226,26 @@ describe("agx tailscale control server (Headscale and friends)", () => {
 		expect(plainHttp.code).toBe(3);
 		expect(plainHttp.stderr).toMatch(/must be https, or http on a loopback host/);
 		// The refused value was not stored.
-		expect(getProfile("default").tailscale.controlUrl).toBe("http://127.0.0.1:8080");
+		expect(getProfile("default").tailscale.controlUrl).toBe("http://127.0.0.1:8080/");
 
 		const malformed = await withStdin(KEY, () =>
 			agx("tailscale", "enable", "--auth-key-stdin", "--control-url", "headscale.internal", "--no-up"),
 		);
 		expect(malformed.code).toBe(3);
 		expect(malformed.stderr).toMatch(/not a valid URL/);
+	});
+
+	it("rejects credentials and fragments in --control-url without echoing the value", async () => {
+		for (const value of [
+			"https://alice:s3cret@headscale.internal",
+			"https://headscale.internal/#s3cret",
+		]) {
+			const run = await withStdin(KEY, () =>
+				agx("tailscale", "enable", "--auth-key-stdin", "--control-url", value, "--no-up"),
+			);
+			expect(run.code).toBe(3);
+			expect(run.stderr).not.toContain(value);
+		}
 	});
 
 	it("an empty --control-url clears the stored value", async () => {
@@ -256,9 +269,9 @@ describe("agx tailscale control server (Headscale and friends)", () => {
 		const run = await agx("tailscale", "up", "--json");
 		expect(run.code, run.stderr).toBe(0);
 		expect(calls).toHaveLength(1);
-		expect(calls[0].options.controlUrl).toBe("https://headscale.env");
+		expect(calls[0].options.controlUrl).toBe("https://headscale.env/");
 		expect(jsonDocuments(run.stdout).at(-1)).toMatchObject({
-			controlUrl: "https://headscale.env",
+			controlUrl: "https://headscale.env/",
 		});
 	});
 
@@ -273,6 +286,39 @@ describe("agx tailscale control server (Headscale and friends)", () => {
 		// The config error comes from resolving the profile before any node
 		// starts; the stored opt-in stays, as for any failed verification.
 		expect(calls).toHaveLength(0);
+	});
+
+	it("rejects credentials and fragments in AGX_TAILSCALE_CONTROL_URL without echoing the value", async () => {
+		fakeStarter();
+		for (const value of [
+			"https://alice:s3cret@headscale.env",
+			"https://headscale.env/#s3cret",
+		]) {
+			process.env.AGX_TAILSCALE_CONTROL_URL = value;
+			const run = await withStdin(KEY, () =>
+				agx("tailscale", "enable", "--auth-key-stdin"),
+			);
+			expect(run.code).toBe(3);
+			expect(run.stderr).not.toContain(value);
+			expect(calls).toHaveLength(0);
+		}
+	});
+
+	it("passes the normalized control URL to the launcher", async () => {
+		fakeStarter();
+		await withStdin(KEY, () =>
+			agx(
+				"tailscale",
+				"enable",
+				"--auth-key-stdin",
+				"--control-url",
+				"http://0x7f.1:8080",
+			),
+		);
+		expect(getProfile("default").tailscale.controlUrl).toBe(
+			"http://127.0.0.1:8080/",
+		);
+		expect(calls[0].options.controlUrl).toBe("http://127.0.0.1:8080/");
 	});
 });
 
@@ -756,14 +802,14 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 				),
 			);
 			expect(earlier.code, earlier.stderr).toBe(0);
-			expect(getProfile("default").tailscale.controlUrl).toBe("https://headscale.internal");
+			expect(getProfile("default").tailscale.controlUrl).toBe("https://headscale.internal/");
 
 			await login([...CONTRACT.scopes]);
 			serveTailnets([{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }], CREDENTIAL);
 			const run = await agx("tailscale", "enable", "--ellaworx", "--no-up");
 			expect(run.code, run.stderr).toBe(0);
 			expect(getProfile("default").tailscale.controlUrl).toBeNull();
-			expect(run.stderr + run.stdout).toMatch(/Cleared the stored control server \(https:\/\/headscale\.internal\)/);
+			expect(run.stderr + run.stdout).toMatch(/Cleared the stored control server \(https:\/\/headscale\.internal\/\)/);
 		});
 
 		it("refuses --tailnet without --ellaworx (exit 2)", async () => {
