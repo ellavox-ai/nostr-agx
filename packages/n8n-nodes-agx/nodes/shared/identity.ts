@@ -1,10 +1,11 @@
-import type { AgxLogger } from "@nostr-agx/core";
+import { type AgxLogger, TASK_CONTENT_TYPE } from "@nostr-agx/core";
 import {
 	type AgxSigner,
 	hexToBytes,
 	localSigner,
 	NostrTransport,
 	publicKeyFromSecret,
+	readSecretKeyInput,
 	toNpub,
 } from "@nostr-agx/nostr";
 import type {
@@ -14,7 +15,7 @@ import type {
 } from "n8n-workflow";
 import { nip19 } from "nostr-tools";
 import WebSocket from "ws";
-import { shown } from "./secrets";
+import { resultScrubber, shown } from "./secrets";
 
 /**
  * The agent identity behind an "AGX Agent Identity" credential: the signer, the
@@ -26,6 +27,8 @@ import { shown } from "./secrets";
 export interface AgxIdentity {
 	/** Signs, encrypts and decrypts for this agent. The secret key stays in it. */
 	signer: AgxSigner;
+	/** A task message's text as it may be sent: see {@link resultScrubber}. */
+	scrubResult: (text: string) => string;
 	publicKey: string;
 	npub: string;
 	relays: string[];
@@ -50,22 +53,22 @@ function urlProtocol(input: string): string | null {
 	}
 }
 
-/** Accept an `nsec1…` key or a bare 64-character hex secret, as the CLI does.
- * `@nostr-agx/nostr` deliberately exposes no nsec codec, so `nostr-tools`'
- * `nip19` is used directly. */
+/** Accept an `nsec1…` key (also in capitals, or behind `nostr:`) or a bare 64-character
+ * hex secret, as the CLI does: `@nostr-agx/nostr` says which of the two was typed.
+ * It deliberately exposes no nsec codec, so `nostr-tools`' `nip19` is used directly. */
 export function parseSecretKey(input: string): Uint8Array {
-	const trimmed = input.trim();
-	if (trimmed.startsWith("nsec1")) {
-		const secretKey = decodeNsec(trimmed);
+	const key = readSecretKeyInput(input);
+	if (key?.kind === "nsec") {
+		const secretKey = decodeNsec(key.bech32);
 		if (!secretKey) {
 			throw new Error("The secret key is not a valid nsec1… key.");
 		}
 		return secretKey;
 	}
-	if (/^[0-9a-f]{64}$/i.test(trimmed)) {
-		return hexToBytes(trimmed.toLowerCase());
+	if (key?.kind === "hex") {
+		return hexToBytes(key.hex);
 	}
-	if (trimmed.startsWith("npub1")) {
+	if (input.trim().startsWith("npub1")) {
 		throw new Error(
 			"That is a public key (npub1…). The credential needs the agent's secret key: nsec1… or 64 hex characters.",
 		);
@@ -116,6 +119,7 @@ export function identityFromCredentials(
 	const publicKey = publicKeyFromSecret(secretKey);
 	return {
 		signer: localSigner(secretKey),
+		scrubResult: resultScrubber(secretKey),
 		publicKey,
 		npub: toNpub(publicKey),
 		relays: parseRelays(String(data.relays ?? "")),
@@ -124,16 +128,27 @@ export function identityFromCredentials(
 	};
 }
 
-export function createTransport(
+export async function createTransport(
 	identity: AgxIdentity,
 	logger?: AgxLogger,
 ): Promise<NostrTransport> {
-	return NostrTransport.create({
+	const transport = await NostrTransport.create({
 		signer: identity.signer,
 		relays: identity.relays,
 		ws: WebSocket,
 		logger,
 	});
+	// Every task result this node sends leaves through this method, whatever
+	// produced it, so it is scrubbed here, once, before it is signed and wrapped.
+	const publish = transport.publishMessage.bind(transport);
+	transport.publishMessage = async (to, message) =>
+		publish(
+			to,
+			message.contentType === TASK_CONTENT_TYPE
+				? { ...message, text: identity.scrubResult(message.text) }
+				: message,
+		);
+	return transport;
 }
 
 /** The library's logger, on top of n8n's. */
