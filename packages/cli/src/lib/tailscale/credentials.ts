@@ -27,8 +27,11 @@ const tailscaleSecretSchema = z.object({
 		.object({
 			loginApiBaseUrl: z.string(),
 			organizationId: z.string().nullable(),
+			clientId: z.string(),
 			tailnet: z.string(),
-			apiBaseUrl: z.string().nullable(),
+			tokenUrl: z.string(),
+			tokenAuth: z.enum(["basic", "post"]),
+			apiBaseUrl: z.string(),
 		})
 		.nullable()
 		.default(null),

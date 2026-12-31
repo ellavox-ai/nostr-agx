@@ -319,12 +319,22 @@ async function enableViaEllaworx(
 	const oauth = profileBefore.tailscale.oauth;
 	const storedEllaworx = secretBefore.ellaworxCredential;
 	// Only a client this CLI provisioned — one recorded, with its secret, in
-	// tailscale.json — may be reused. A client id left in config.json (for
-	// example by `tailscale disable --forget`, which deletes the secret file)
-	// has nothing to reuse: the secret is shown once and cannot be restored,
-	// so a fresh client is provisioned instead.
+	// tailscale.json — may be reused, and only when the profile's OAuth settings
+	// still match what the mint answer said. A client set up with the manual
+	// --oauth-client-id route is not an Ellaworx client: it is replaced, not
+	// silently adopted. A client id left in config.json (for example by
+	// `tailscale disable --forget`, which deletes the secret file) has nothing
+	// to reuse: the secret is shown once and cannot be restored, so a fresh
+	// client is provisioned instead.
 	const reusableEllaworx = Boolean(
-		storedEllaworx && oauth.clientId && secretBefore.oauthClientSecret,
+		storedEllaworx &&
+			oauth.clientId &&
+			secretBefore.oauthClientSecret &&
+			oauth.clientId === storedEllaworx.clientId &&
+			oauth.tailnet === storedEllaworx.tailnet &&
+			oauth.tokenUrl === storedEllaworx.tokenUrl &&
+			oauth.tokenAuth === storedEllaworx.tokenAuth &&
+			oauth.apiBaseUrl === storedEllaworx.apiBaseUrl,
 	);
 	if (
 		reusableEllaworx &&
@@ -354,18 +364,29 @@ async function enableViaEllaworx(
 			name: null,
 			clientId: oauth.clientId!,
 			clientSecret: secretBefore.oauthClientSecret!,
-			tokenUrl: oauth.tokenUrl,
-			tokenAuth: oauth.tokenAuth,
+			tokenUrl: storedEllaworx!.tokenUrl,
+			tokenAuth: storedEllaworx!.tokenAuth,
 			tailnet: storedEllaworx!.tailnet,
 			apiBaseUrl: storedEllaworx!.apiBaseUrl,
 		};
 	} else {
+		if (
+			storedEllaworx &&
+			secretBefore.oauthClientSecret &&
+			!options.replace &&
+			!reusableEllaworx
+		) {
+			throw configError(
+				`Profile "${profileName}" has an Ellaworx client whose local settings changed.`,
+				"Restore the saved client settings or pass --replace to mint a replacement.",
+			);
+		}
 		credential = await createEllaworxTailnetCredential(target, {
 			tailnet: selected.tailnet,
 			hostLabel: hostname(),
 		});
 	}
-	const replacedExisting = Boolean(storedEllaworx);
+	const replacedExisting = Boolean(storedEllaworx || oauth.clientId);
 
 	let clearedControlUrl: string | null = null;
 	const rollbackSecret = writeEllaworxCredentialSecretFirst(
@@ -374,8 +395,13 @@ async function enableViaEllaworx(
 		{
 			loginApiBaseUrl: entry.apiBaseUrl,
 			organizationId: entry.organization?.id ?? null,
+			clientId: credential.clientId,
 			tailnet: credential.tailnet,
-			apiBaseUrl: credential.apiBaseUrl,
+			tokenUrl: credential.tokenUrl,
+			tokenAuth:
+				credential.tokenAuth ?? profileBefore.tailscale.oauth.tokenAuth,
+			apiBaseUrl:
+				credential.apiBaseUrl ?? DEFAULT_TAILSCALE_API_BASE_URL,
 		},
 	);
 	let next: ReturnType<typeof updateProfile>;
