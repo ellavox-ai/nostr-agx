@@ -120,26 +120,66 @@ export function saveTailscaleSecret(
 }
 
 /** Write the Ellaworx secret before publishing its client id/config. The
- * returned rollback restores the previous secret file if the config write
- * fails, so a profile can never point at an unstored client secret. */
+ * returned rollback undoes that write if the config write fails, so a profile
+ * can never point at an unstored client secret.
+ *
+ * Both halves hold the secrets lock. The snapshot and the save happen under one
+ * hold, so nothing another command saves can land between them. The rollback
+ * takes the lock again, reads the file as it is then, and puts back only the two
+ * fields this write set (`oauthClientSecret` and `ellaworxCredential`), and only
+ * while they are still this write's: another command's later save, of an
+ * `authKey` or of a newer Ellaworx client, is kept. The file is removed only when
+ * there was none before and nothing else has been stored in it since. */
 export function writeEllaworxCredentialSecretFirst(
 	profile: string,
 	clientSecret: string,
 	context: EllaworxCredentialContext,
 ): () => void {
 	const path = tailscaleSecretsPath(profile);
-	const existed = existsSync(path);
-	const previous = loadTailscaleSecret(profile);
-	saveTailscaleSecret(profile, {
-		oauthClientSecret: clientSecret,
-		ellaworxCredential: context,
+	const { existed, previous } = withFileLock(path, SECRETS_LOCK, () => {
+		const existedBefore = existsSync(path);
+		const snapshot = loadTailscaleSecret(profile);
+		saveTailscaleSecret(profile, {
+			oauthClientSecret: clientSecret,
+			ellaworxCredential: context,
+		});
+		return { existed: existedBefore, previous: snapshot };
 	});
 	return () => {
-		if (existed) {
-			writePrivateJson(path, previous);
-		} else {
-			removePrivateFile(path);
-		}
+		withFileLock(path, SECRETS_LOCK, () => {
+			if (!existsSync(path)) {
+				// Forgotten since: nothing of this write is left to undo.
+				return;
+			}
+			const current = loadTailscaleSecret(profile);
+			if (
+				current.oauthClientSecret !== clientSecret ||
+				current.ellaworxCredential?.clientId !== context.clientId
+			) {
+				// Another command has stored its own client since; keep it.
+				return;
+			}
+			const restored: TailscaleSecret = {
+				...current,
+				oauthClientSecret: previous.oauthClientSecret,
+				ellaworxCredential: previous.ellaworxCredential,
+				version: 1,
+				updatedAt: new Date().toISOString(),
+			};
+			assertFileLockHeld(path, SECRETS_LOCK);
+			if (
+				!existed &&
+				restored.authKey === null &&
+				restored.oauthClientSecret === null &&
+				restored.ellaworxCredential === null
+			) {
+				removePrivateFile(path);
+				return;
+			}
+			writePrivateJson(path, restored, {
+				beforePublish: () => assertFileLockHeld(path, SECRETS_LOCK),
+			});
+		});
 	};
 }
 

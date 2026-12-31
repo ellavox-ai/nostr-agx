@@ -17,6 +17,8 @@ import {
 	setTailscaleStarterForTests,
 } from "../lib/tailscale/index.js";
 import { TAILNETS_MINT_SCOPE } from "../lib/tailscale/ellaworx.js";
+import { AgxCliError, configError, EXIT } from "../lib/errors.js";
+import { secretRollbackFailed } from "./tailscale.js";
 import { type HeldConfigLock, holdConfigLockUntilSomeoneWaits, PATIENT_TEST_MS } from "../test/config-lock-helpers.js";
 import { agx, jsonDocuments, sandbox } from "../test/helpers.js";
 import { CONTRACT, type MockIndexServer, type MockResponse, startMockIndexServer } from "../test/mock-index-server.js";
@@ -1132,3 +1134,32 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 			expect(getProfile("default").tailscale.controlUrl).toBeNull();
 		}, PATIENT_TEST_MS);
 	});
+
+// When the profile update after `enable --ellaworx` wrote its secret fails, the write is undone. If the
+// undo fails too (another command holding the secrets lock, say), the error must not hide either cause.
+describe("a failed profile update whose secret could not be restored", () => {
+	it("names both causes and keeps the undo's own remediation, such as a busy lock", () => {
+		const update = new Error("config.json could not be written: disk is full.");
+		const busy = configError(
+			"Could not take the Tailscale secrets lock on /home/a/profiles/default/tailscale.json: another agx command has held it for more than 5 seconds.",
+			"If no other agx command is running:\n    rm /home/a/profiles/default/tailscale.json.lock",
+		);
+
+		const error = secretRollbackFailed("default", update, busy);
+
+		expect(error).toBeInstanceOf(AgxCliError);
+		expect(error.exitCode).toBe(EXIT.config);
+		expect(error.message).toContain('Could not update profile "default": config.json could not be written: disk is full.');
+		expect(error.message).toContain("Its previous Tailscale secret file could not be restored either:");
+		expect(error.message).toContain("Tailscale secrets lock");
+		expect(error.remediation).toBe(busy.remediation);
+	});
+
+	it("falls back to checking the profile files when the undo's error carries no remediation", () => {
+		const error = secretRollbackFailed("work", new Error("update failed"), new Error("EACCES: permission denied"));
+
+		expect(error.message).toContain('Could not update profile "work": update failed');
+		expect(error.message).toContain("EACCES: permission denied");
+		expect(error.remediation).toBe("Check the profile files and permissions before retrying.");
+	});
+});
