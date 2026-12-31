@@ -21,7 +21,13 @@ import { profileDir, tailscaleSecretsPath } from "../paths.js";
 import { setStdinForTests } from "../stdin.js";
 import { type HeldConfigLock, holdLockUntilSomeoneWaits, PATIENT_TEST_MS } from "../../test/config-lock-helpers.js";
 import { agx, jsonDocuments, sandbox } from "../../test/helpers.js";
-import { forgetTailscaleSecret, loadTailscaleSecret, saveTailscaleSecret } from "./credentials.js";
+import {
+	type EllaworxCredentialContext,
+	forgetTailscaleSecret,
+	loadTailscaleSecret,
+	saveTailscaleSecret,
+	writeEllaworxCredentialSecretFirst,
+} from "./credentials.js";
 
 // The Tailscale secrets file of a profile is read, changed and written back whole. Two agx commands
 // that overlap each read the same old file, and the later write drops the earlier one's key, with both
@@ -193,11 +199,11 @@ describe("saving a Tailscale secret with no other writer", () => {
 		vi.useFakeTimers({ toFake: ["Date"], now: new Date(FROZEN) });
 		try {
 			const saved = saveTailscaleSecret("default", { authKey: KEY });
-			expect(saved).toEqual({ version: 1, authKey: KEY, oauthClientSecret: null, updatedAt: FROZEN });
+			expect(saved).toEqual({ version: 1, authKey: KEY, oauthClientSecret: null, ellaworxCredential: null, updatedAt: FROZEN });
 		} finally {
 			vi.useRealTimers();
 		}
-		const expected = `${JSON.stringify({ version: 1, authKey: KEY, oauthClientSecret: null, updatedAt: FROZEN }, null, 2)}\n`;
+		const expected = `${JSON.stringify({ version: 1, authKey: KEY, oauthClientSecret: null, ellaworxCredential: null, updatedAt: FROZEN }, null, 2)}\n`;
 		expect(readFileSync(secretsFile(), "utf8")).toBe(expected);
 		expect(statSync(secretsFile()).mode & 0o777).toBe(0o600);
 		expect(profileFiles()).toEqual(["tailscale.json"]);
@@ -463,6 +469,113 @@ describe("a save whose lock was taken over while it was stopped", () => {
 		saveTailscaleSecret("default", { oauthClientSecret: CLIENT_SECRET });
 		expect(stored()).toMatchObject({ authKey: KEY, oauthClientSecret: CLIENT_SECRET });
 		expect(profileFiles()).toEqual(["tailscale.json"]);
+	});
+});
+
+/** The client context `agx tailscale enable --ellaworx` stores beside the client secret. */
+function ellaworx(clientId: string): EllaworxCredentialContext {
+	return {
+		loginApiBaseUrl: "https://api.ellaworx.test",
+		organizationId: "org-1",
+		clientId,
+		tailnet: "example.ts.net",
+		tokenUrl: "https://api.tailscale.test/api/v2/oauth/token",
+		tokenAuth: "basic",
+		apiBaseUrl: "https://api.tailscale.test",
+	};
+}
+
+// `agx tailscale enable --ellaworx` writes the new client's secret before it points the profile at the
+// client, and undoes that write if the profile update fails. The undo runs after other commands may
+// have saved, so it holds the lock, starts from the file as it is then, and takes out only its own write.
+describe("undoing an Ellaworx secret written before the profile", () => {
+	it("puts the previous client back and keeps an auth key another command saved in between", () => {
+		saveTailscaleSecret("default", { oauthClientSecret: "old-client-secret", ellaworxCredential: ellaworx("old-client") });
+		const undo = writeEllaworxCredentialSecretFirst("default", CLIENT_SECRET, ellaworx("new-client"));
+		expect(stored()).toMatchObject({ oauthClientSecret: CLIENT_SECRET, ellaworxCredential: { clientId: "new-client" } });
+
+		saveTailscaleSecret("default", { authKey: KEY });
+		undo();
+
+		expect(stored()).toMatchObject({
+			authKey: KEY,
+			oauthClientSecret: "old-client-secret",
+			ellaworxCredential: { clientId: "old-client" },
+		});
+		expect(statSync(secretsFile()).mode & 0o777).toBe(0o600);
+		expect(profileFiles()).toEqual(["tailscale.json"]);
+	});
+
+	it("removes the file when there was none before and nothing else was stored in it since", () => {
+		makeProfileDir();
+		const undo = writeEllaworxCredentialSecretFirst("default", CLIENT_SECRET, ellaworx("new-client"));
+		expect(existsSync(secretsFile())).toBe(true);
+
+		undo();
+
+		expect(existsSync(secretsFile())).toBe(false);
+		expect(profileFiles()).toEqual([]);
+	});
+
+	it("keeps the file, without this client, when there was none before but another command stored an auth key since", () => {
+		makeProfileDir();
+		const undo = writeEllaworxCredentialSecretFirst("default", CLIENT_SECRET, ellaworx("new-client"));
+		saveTailscaleSecret("default", { authKey: KEY });
+
+		undo();
+
+		expect(stored()).toMatchObject({ authKey: KEY, oauthClientSecret: null, ellaworxCredential: null });
+		expect(profileFiles()).toEqual(["tailscale.json"]);
+	});
+
+	it("leaves alone a newer client that another command stored since", () => {
+		const undo = writeEllaworxCredentialSecretFirst("default", CLIENT_SECRET, ellaworx("new-client"));
+		saveTailscaleSecret("default", { oauthClientSecret: "newer-client-secret", ellaworxCredential: ellaworx("newer-client") });
+		const before = readFileSync(secretsFile(), "utf8");
+
+		undo();
+
+		expect(readFileSync(secretsFile(), "utf8")).toBe(before);
+	});
+
+	it("does nothing when the secrets were forgotten since", () => {
+		const undo = writeEllaworxCredentialSecretFirst("default", CLIENT_SECRET, ellaworx("new-client"));
+		expect(forgetTailscaleSecret("default")).toBe(true);
+
+		undo();
+
+		expect(existsSync(secretsFile())).toBe(false);
+	});
+
+	it("writes the undo while this process holds the lock, and lets go of it afterwards", () => {
+		saveTailscaleSecret("default", { authKey: KEY });
+		const undo = writeEllaworxCredentialSecretFirst("default", CLIENT_SECRET, ellaworx("new-client"));
+		const holderAtWrite: Array<number | null> = [];
+		whileStopped(() => {
+			holderAtWrite.push(existsSync(lockFile()) ? JSON.parse(readFileSync(lockFile(), "utf8")).pid : null);
+		});
+
+		undo();
+
+		expect(holderAtWrite).toEqual([process.pid]);
+		expect(existsSync(lockFile())).toBe(false);
+		expect(stored()).toMatchObject({ authKey: KEY, oauthClientSecret: null, ellaworxCredential: null });
+	});
+
+	it("waits for another process's lock, gives up after 5 seconds with a plain error, and writes nothing", async () => {
+		const undo = writeEllaworxCredentialSecretFirst("default", CLIENT_SECRET, ellaworx("new-client"));
+		const before = readFileSync(secretsFile(), "utf8");
+		plantLiveLock();
+
+		const run = await onMovedClock(() => undo());
+
+		expect(run.error).toBeInstanceOf(AgxCliError);
+		const error = run.error as AgxCliError;
+		expect(error.exitCode).toBe(EXIT.config);
+		expect(error.message).toContain("Tailscale secrets lock");
+		expect(error.message).not.toContain(CLIENT_SECRET);
+		expect(run.waited).toBeGreaterThanOrEqual(5_000);
+		expect(readFileSync(secretsFile(), "utf8")).toBe(before);
 	});
 });
 
