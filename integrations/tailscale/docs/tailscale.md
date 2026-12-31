@@ -173,10 +173,9 @@ agx serve
 - **Credentials stay out of argv.** The client secret is piped on stdin (CLI)
   or read from the environment, never passed as a command-line argument.
 
-With the login key's `tailnets:mint` scope, the CLI also provisions the client
-itself: `agx tailscale enable --ellaworx` lists your organization's tailnet
-assignments, mints the OAuth client (`tailnetCredentials.create`, named
-`agx:<host>`), and stores the client id and secret for you — the
+`agx tailscale enable --ellaworx` lists your organization's tailnet
+assignments and provisions the OAuth client (`tailnetCredentials.create`,
+named `agx:<host>`), storing its id and secret for you — the
 `--oauth-url`/`--oauth-client-id` pair above, with nothing to copy by hand:
 
 ```bash
@@ -184,9 +183,15 @@ agx tailscale enable --ellaworx [--tailnet <name>]
 agx tailscale up
 ```
 
-The scope comes with `agx login`; an older login without it (or a server that
-predates the mint endpoints) exits 4 with a re-login remedy, and an
-organization with no tailnet assigned exits 6.
+Ordinary `agx login` keys have only the core scopes. When needed, this command
+requests `tailnets:mint` through a same-organization step-up login, uses that
+key only in memory, and revokes it after provisioning. A saved Ellaworx client
+for the selected tailnet is reused. Manual OAuth clients are not treated as
+Ellaworx clients. `--replace` forces a new client, but since the server API has
+no client-revocation procedure, the old one may remain active and should be
+revoked in Tailscale administration. A server that predates the mint endpoints
+cannot perform the step-up, and an organization with no tailnet assigned exits
+6.
 
 ## Routing scope
 

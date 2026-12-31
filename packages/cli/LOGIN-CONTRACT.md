@@ -37,11 +37,13 @@ This is not the NIP-AGX protocol. That is [`packages/core/SPEC.md`](../core/SPEC
 `listings:read`, `listings:write`, `domains:read`, `domains:write`, `tailnets:mint`
 
 - `:write` does not imply `:read`.
-- `tailnets:mint` covers the tailnet procedures of §1.11. agx requests it with
-  every login; a server that predates §1.11 refuses the extended request with
-  `invalid_scope` (§1.2), and agx then retries the code request without it, so
-  the login proceeds with the four core scopes and `agx tailscale enable
-  --ellaworx` refuses until a login on a server that grants the scope (§1.9).
+- `tailnets:mint` covers the tailnet procedures of §1.11. Ordinary `agx login`
+  requests only the four core scopes. `agx tailscale enable --ellaworx` starts
+  a step-up login for the same organization with `tailnets:mint`; if the server
+  refuses that scope, the existing login remains in place.
+- Existing keys are not changed by this policy update. Run `agx login --force`
+  once to replace a legacy key that already includes `tailnets:mint` with a
+  core-scoped login.
 - On the wire a scope string is space-delimited, in canonical order.
 
 **User code** format: `^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$`. Clients display it verbatim and do not validate it strictly.
@@ -55,7 +57,7 @@ Request fields. All are optional for the server; agx always sends the first thre
 | Field | Type | Rules |
 |---|---|---|
 | `client_id` | string | A client id the server has registered. agx sends `"agx"`. An unknown value is 400 `invalid_client`. Clients that send no `client_id` keep the legacy behaviour (§1.9). |
-| `scope` | string | A space-delimited subset of the scopes the client may ask for; anything else is 400 `invalid_scope`. Defaults to the client's default scopes. Not allowed for a client whose keys are unscoped, which includes every request without a `client_id` (400 `invalid_scope`). agx sends `listings:read listings:write domains:read domains:write tailnets:mint`. |
+| `scope` | string | A space-delimited subset of the scopes the client may ask for; anything else is 400 `invalid_scope`. Defaults to the client's default scopes. Not allowed for a client whose keys are unscoped, which includes every request without a `client_id` (400 `invalid_scope`). Ordinary login asks for the four core scopes; the Ellaworx Tailscale step-up also asks for `tailnets:mint`. |
 | `host_label` | string | Shown on the approval page as reported by the device, not verified. The server sanitizes it: Unicode NFKC, control and format characters removed, whitespace collapsed and trimmed, at most 64 characters, empty becomes null. agx sends the machine's host name. |
 | `org_hint` | string | Slug of an existing organization to preselect. Must be a well-formed slug of 3 to 32 characters, else 400 `invalid_request`. The server does not look it up here, so the endpoint tells an anonymous caller nothing about which organizations exist. agx sends it for `--org <slug>`. |
 | `new_org` | boolean, or `"true"` / `"false"` | Ask the approver to create a new organization. With `org_hint` it is 400 `invalid_request`. agx sends `true` for `--new-org`. |
@@ -91,12 +93,9 @@ What agx does with the answer:
 
 - It requires `device_code`, `user_code`, `verification_uri` and a positive `expires_in`. If `verification_uri_complete` is absent it builds `{verification_uri}?code={user_code}`. If `interval` is absent it uses 5.
 - **No `scope` in the answer: agx stops before showing a code (exit 6).** A server that does not echo the scope would issue an unscoped key that never expires.
-- **A refusal that blames the requested scope for the request that includes
-  `tailnets:mint`: agx retries once without it** (§1.1), so the login proceeds
-  with the four core scopes. That is any 4xx whose `error` is `invalid_scope`
-  or `unsupported_scope`, or whose `error_description` names a scope: the
-  index answers 400 `invalid_scope`, and a non-standard shape must not fail
-  every login. Any other refusal ends the run.
+- **A refusal that blames the requested scope for a Tailscale step-up ends that
+  run without issuing a code.** agx does not retry with fewer scopes or replace
+  the existing login. Ordinary login asks only for the core scopes.
 - **A `verification_uri` or `verification_uri_complete` on another origin than base: agx stops before showing a code (exit 6).** A login code is only ever entered on the server being logged in to.
 - 429 is exit 6, and the message quotes `Retry-After` (seconds or an HTTP date). A 5xx or an unreachable server is exit 5. Any other non-200 answer, or a body that is not a JSON object, is exit 6; agx prints `error` and `error_description` with control characters removed and cut to 200 characters.
 
@@ -421,7 +420,7 @@ Only one agx process polls a code at a time (a lock file beside `pending-login.j
 - A successful login removes the profile's 0.3 key from `config.json` and says so on stderr. It does not revoke that key.
 - `AGX_API_KEY`, when set, still takes precedence over a login for every other command. `agx login` and `agx logout` print a reminder.
 
-**A server that predates `tailnets:mint` (before §1.11).** The code request that includes it gets refused; whatever shape the refusal takes, agx retries once without the scope (§1.2), so the login still succeeds with the four core scopes. `agx tailscale enable --ellaworx` refuses (exit 4) and says to re-run `agx login` until a login on a server that grants the scope is stored.
+**A server that predates `tailnets:mint` (before §1.11).** Ordinary login still succeeds with the four core scopes. A Tailscale step-up request that includes `tailnets:mint` is refused without replacing the existing login; `agx tailscale enable --ellaworx` reports that this server must support scoped step-up login.
 
 ### 1.10 Contract fixture
 
@@ -439,7 +438,7 @@ Only one agx process polls a code at a time (a lock file beside `pending-login.j
 
 Specified here for `agx tailscale enable --ellaworx` (Ellaworx epics EL-461, EL-464, EL-465). A server without these procedures answers 404, which the CLI reports as such; nothing else changes.
 
-Both procedures require the `tailnets:mint` scope (§1.1): a scoped key without it gets 403 `INSUFFICIENT_SCOPE` with `required: "tailnets:mint"` (§1.7), and the CLI then tells the person to re-run `agx login`. An unscoped key may call both. The server re-checks, live, that the key's owner still belongs to the key's organization; one who has left gets `API_KEY_OWNER_NOT_MEMBER` (§1.7), as for every other procedure.
+Both procedures require the `tailnets:mint` scope (§1.1): a scoped key without it gets 403 `INSUFFICIENT_SCOPE` with `required: "tailnets:mint"` (§1.7). Before calling either procedure, the CLI checks the locally stored scope list; if it lacks `tailnets:mint`, the CLI performs a same-organization step-up. The resulting key is held only in memory and revoked after the procedure attempt; it never replaces the profile's ordinary login key. An unscoped key may call both without a step-up; if the server refuses it, the CLI recommends `agx login --force` followed by a retry. The server re-checks, live, that the key's owner still belongs to the key's organization; one who has left gets `API_KEY_OWNER_NOT_MEMBER` (§1.7), as for every other procedure.
 
 **`tailnets.list`**
 
@@ -474,7 +473,7 @@ Both procedures require the `tailnets:mint` scope (§1.1): a scoped key without 
 
 - `name` is the credential's name on the server; auto-provisioned credentials are named `agx:<hostLabel>` (with the sanitized label; empty becomes a server-chosen default).
 - `clientId` and `clientSecret` are the provisioned OAuth client. `clientSecret` is a bearer secret: it is returned exactly once, here, and never appears in any other response or log. The CLI stores it in the profile's `tailscale.json` (mode `0600`, field `oauthClientSecret`) and never prints or logs it; an error message may quote nothing but the server's own text, redacted as §1.1 requires.
-- `tokenUrl` is the OAuth token endpoint to join the tailnet with (the EL-465 broker): a `client_credentials` request that answers `{"authKey":"tskey-…"}` or `{"access_token":…}`. `tokenAuth` is how the secret is presented (`basic` for client_secret_basic, `post` for client_secret_post); when it is absent the CLI keeps what the profile already had.
-- `apiBaseUrl`, when set, is the Tailscale API an access token from `tokenUrl` is exchanged at; `null` keeps the SDK's default.
+- `tokenUrl` is the OAuth token endpoint to join the tailnet with (the EL-465 broker): a `client_credentials` request that answers `{"authKey":"tskey-…"}` or `{"access_token":…}`. It must be an HTTPS URL without userinfo or a fragment. `tokenAuth` is how the secret is presented (`basic` for client_secret_basic, `post` for client_secret_post); when it is absent the CLI keeps what the profile already had.
+- `apiBaseUrl`, when set, is the Tailscale API an access token from `tokenUrl` is exchanged at; it must also be HTTPS without userinfo or a fragment. `null` resets the CLI to the SDK's default, not to an older profile override.
 
-**What `agx tailscale enable --ellaworx` does.** It lists the organization's tailnets, asks which one to join when there is more than one (a terminal prompt; under `--json` or with piped stdin it exits 6, listing them and the `--tailnet <name>` remedy), calls `tailnetCredentials.create`, and stores `clientId` and `tokenUrl` in the profile with `authMode: "oauth"`, plus the secret in `profiles/<name>/tailscale.json`. From there it behaves like any other OAuth enable: `agx tailscale up` joins the tailnet through `tokenUrl`. Nothing printed — stdout, stderr, or a JSON document — contains the client secret or the minted key.
+**What `agx tailscale enable --ellaworx` does.** When it needs to call the tailnet procedures, a scoped login without `tailnets:mint` is upgraded through a device-flow step-up for the same organization; the old login is retained if the step-up is refused or approved for a different organization. The step-up key is held only in memory and revoked after the procedure attempt. A saved Ellaworx client for the selected tailnet is reused without a new mint. Otherwise the command lists the organization's tailnets and asks which one to join when there is more than one (a terminal prompt; under `--json` or with piped stdin it exits 6, listing them and the `--tailnet <name>` remedy), then calls `tailnetCredentials.create`. `--replace` explicitly mints a new client instead; because this API contract has no client-revocation procedure, the prior client may remain active and should be revoked in Tailscale administration. Manual OAuth settings are not treated as Ellaworx clients. The CLI writes a new secret to `profiles/<name>/tailscale.json` before updating the profile, and rolls it back if the profile update fails. From there `agx tailscale up` joins through `tokenUrl`. Nothing printed — stdout, stderr, or a JSON document — contains the client secret or the minted key.

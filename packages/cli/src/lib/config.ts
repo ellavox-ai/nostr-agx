@@ -42,6 +42,9 @@ export const DEFAULT_API_BASE_URL = "https://app.ellaworks.ai";
  * by `agx login` only; every other command keeps using what is stored. */
 export const LEGACY_DEFAULT_API_BASE_URL = "http://localhost:3000";
 
+export const DEFAULT_TAILSCALE_API_BASE_URL =
+	"https://api.tailscale.com/api/v2";
+
 /**
  * Opt-in Tailscale integration for this profile. Tailscale is transport-only:
  * `@nostr-agx/tailscale` starts a bundled tsnet node and its loopback SOCKS5
@@ -67,7 +70,7 @@ export const tailscaleOAuthSchema = z.object({
 	tailnet: z.string().default("-"),
 	/** Only used when the OAuth service returns an access token instead of an
 	 * auth key: the Tailscale API that mints one. */
-	apiBaseUrl: z.string().default("https://api.tailscale.com/api/v2"),
+	apiBaseUrl: z.string().default(DEFAULT_TAILSCALE_API_BASE_URL),
 	/** Optional tags for a minted auth key. They must exist in the tailnet ACL. */
 	tags: z.array(z.string()).default([]),
 });

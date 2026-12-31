@@ -1,14 +1,21 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { TailscaleStartOptions } from "@nostr-agx/tailscale";
-import { getProfile } from "../lib/config.js";
-import { setCredential } from "../lib/credentials.js";
+import {
+	DEFAULT_TAILSCALE_API_BASE_URL,
+	getProfile,
+	updateProfile,
+} from "../lib/config.js";
+import { getCredential, setCredential } from "../lib/credentials.js";
 import { createIdentity } from "../lib/identity.js";
 import { configPath, tailscaleSecretsPath } from "../lib/paths.js";
 import { setRuntimeForTests } from "../lib/runtime.js";
 import { setStdinForTests } from "../lib/stdin.js";
-import { setTailscaleStarterForTests } from "../lib/tailscale/index.js";
+import {
+	saveTailscaleSecret,
+	setTailscaleStarterForTests,
+} from "../lib/tailscale/index.js";
 import { TAILNETS_MINT_SCOPE } from "../lib/tailscale/ellaworx.js";
 import { type HeldConfigLock, holdConfigLockUntilSomeoneWaits, PATIENT_TEST_MS } from "../test/config-lock-helpers.js";
 import { agx, jsonDocuments, sandbox } from "../test/helpers.js";
@@ -481,6 +488,7 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 		const CLIENT_SECRET = "ellaworx-client-secret-value";
 		const TOKEN_URL = "https://app.ellaworks.ai/api/tailnet/oauth/token";
 		const ACME_TAILNET = "acme-robots.ts.net";
+		const MINT_SCOPES = [...CONTRACT.scopes, TAILNETS_MINT_SCOPE];
 
 		let mock: MockIndexServer;
 
@@ -518,15 +526,17 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 		function serveTailnets(
 			tailnets: Array<{ id: string; name: string; tailnet: string }>,
 			credential?: Record<string, unknown>,
+			onList?: () => void,
 		): void {
 			mock.setRpc("tailnets/list", (_input, key) => {
 				if (!key.scopes.includes(TAILNETS_MINT_SCOPE)) {
 					return structuredClone(CONTRACT.rpcErrors.INSUFFICIENT_SCOPE) as MockResponse;
 				}
+				onList?.();
 				return { output: tailnets };
 			});
-			mock.setRpc("tailnetCredentials/create", (input) => {
-				if (!mock.keys[0]?.scopes.includes(TAILNETS_MINT_SCOPE)) {
+			mock.setRpc("tailnetCredentials/create", (input, key) => {
+				if (!key.scopes.includes(TAILNETS_MINT_SCOPE)) {
 					return structuredClone(CONTRACT.rpcErrors.INSUFFICIENT_SCOPE) as MockResponse;
 				}
 				return { output: { ...credential, tailnet: (input as { tailnet: string }).tailnet } };
@@ -544,7 +554,7 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 
 		it("--no-up stores the minted OAuth client; the secret is only in tailscale.json (0600)", async () => {
 			fakeStarter();
-			await login([...CONTRACT.scopes]);
+			await login([...MINT_SCOPES]);
 			serveTailnets(
 				[{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }],
 				CREDENTIAL,
@@ -585,8 +595,8 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 
 		it("starts and stops the proxy to verify the minted credentials", async () => {
 			fakeStarter();
-			await login([...CONTRACT.scopes]);
-			const tokenUrl = `${mock.origin}/api/tailnet/oauth/token`;
+			await login([...MINT_SCOPES]);
+			const tokenUrl = TOKEN_URL;
 			serveTailnets(
 				[{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }],
 				{ ...CREDENTIAL, tokenUrl },
@@ -621,7 +631,7 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 
 		it("prompts when there is more than one tailnet, on a terminal", async () => {
 			fakeStarter();
-			await login([...CONTRACT.scopes]);
+			await login([...MINT_SCOPES]);
 			serveTailnets(
 				[
 					{ id: "ta_1", name: "Acme Robots", tailnet: "acme-robots.ts.net" },
@@ -644,7 +654,7 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 		});
 
 		it("without a terminal, several tailnets exit 6 with the list and the --tailnet remedy", async () => {
-			await login([...CONTRACT.scopes]);
+			await login([...MINT_SCOPES]);
 			serveTailnets([
 				{ id: "ta_1", name: "Acme Robots", tailnet: "acme-robots.ts.net" },
 				{ id: "ta_2", name: "Acme Drones", tailnet: "acme-drones.ts.net" },
@@ -659,7 +669,7 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 		});
 
 		it("--tailnet picks an assignment by name, id or tailnet", async () => {
-			await login([...CONTRACT.scopes]);
+			await login([...MINT_SCOPES]);
 			serveTailnets(
 				[
 					{ id: "ta_1", name: "Acme Robots", tailnet: "acme-robots.ts.net" },
@@ -683,7 +693,7 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 		});
 
 		it("an unknown --tailnet exits 6 and lists what there is", async () => {
-			await login([...CONTRACT.scopes]);
+			await login([...MINT_SCOPES]);
 			serveTailnets([{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }]);
 			const run = await agx(
 				"tailscale",
@@ -705,18 +715,87 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 			expect(mock.calls("/api/rpc/tailnets/list")).toHaveLength(0);
 		});
 
-		it("a login without the mint scope exits 4 before any request, saying to re-run agx login", async () => {
-			await login([
-				"listings:read",
-				"listings:write",
-				"domains:read",
-				"domains:write",
-			]);
+		it("requests tailnets:mint temporarily only when --ellaworx needs it", async () => {
+			await login([...CONTRACT.scopes]);
+			serveTailnets(
+				[{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }],
+				CREDENTIAL,
+			);
+			mock.onTokenPoll = (code) => {
+				if (code?.status === "pending") mock.approve();
+			};
+			const restoreRuntime = setRuntimeForTests({ sleep: async () => undefined });
+			try {
+				const run = await agx(
+					"tailscale",
+					"enable",
+					"--ellaworx",
+					"--no-up",
+					"--json",
+				);
+				expect(run.code, run.stderr).toBe(0);
+				expect(mock.calls("/api/auth/device/code")).toHaveLength(1);
+				expect(mock.calls("/api/auth/device/code")[0]?.body).toMatchObject({
+					scope: expect.stringContaining(TAILNETS_MINT_SCOPE),
+					org_hint: "acme-robotics",
+				});
+				// The ordinary login key stays; the mint-scoped step-up key was
+				// revoked after the client was provisioned.
+				expect(mock.keys[0]?.revoked).toBe(false);
+				expect(mock.keys[1]?.scopes).toContain(TAILNETS_MINT_SCOPE);
+				expect(mock.keys[1]?.revoked).toBe(true);
+				expect(getCredential("default")?.apiKey).toBe(mock.keys[0]?.key);
+				expect(getCredential("default")?.scopes).toEqual(CONTRACT.scopes);
+				expect(mock.calls("/api/rpc/tailnets/list")).toHaveLength(1);
+				expect(jsonDocuments(run.stdout)).toHaveLength(1);
+			} finally {
+				restoreRuntime();
+			}
+		});
+
+		it("keeps the existing login when the server refuses the step-up scope", async () => {
+			await login([...CONTRACT.scopes]);
+			const previous = getCredential("default");
+			mock.queueCode({ status: 400, body: { error: "invalid_scope" } });
+
 			const run = await agx("tailscale", "enable", "--ellaworx", "--no-up");
-			expect(run.code).toBe(4);
-			expect(run.stderr).toContain(TAILNETS_MINT_SCOPE);
-			expect(run.stderr).toMatch(/agx login --force/);
+			expect(run.code).toBe(6);
+			expect(run.stderr).toMatch(/refused to start the login/);
+			expect(getCredential("default")?.apiKey).toBe(previous?.apiKey);
+			expect(mock.calls("/api/auth/device/code")).toHaveLength(1);
 			expect(mock.calls("/api/rpc/tailnets/list")).toHaveLength(0);
+		});
+
+		it("keeps the existing login if a step-up is approved for another organization", async () => {
+			await login([...CONTRACT.scopes]);
+			const previous = getCredential("default");
+			mock.onTokenPoll = (code) => {
+				if (code?.status === "pending") {
+					mock.approve({
+						organization: {
+							id: "o_other",
+							slug: "other-org",
+							name: "Other Organization",
+						},
+					});
+				}
+			};
+			const restoreRuntime = setRuntimeForTests({ sleep: async () => undefined });
+			try {
+				const run = await agx(
+					"tailscale",
+					"enable",
+					"--ellaworx",
+					"--no-up",
+				);
+				expect(run.code).toBe(4);
+				expect(run.stderr).toMatch(/different organization/);
+				expect(getCredential("default")?.apiKey).toBe(previous?.apiKey);
+				expect(mock.keys[1]?.revoked).toBe(true);
+				expect(mock.calls("/api/rpc/tailnets/list")).toHaveLength(0);
+			} finally {
+				restoreRuntime();
+			}
 		});
 
 		it("a server-side INSUFFICIENT_SCOPE (an unscoped key) exits 4 with the re-login remedy", async () => {
@@ -729,7 +808,7 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 		});
 
 		it("an organization with no tailnet assigned exits 6", async () => {
-			await login([...CONTRACT.scopes]);
+			await login([...MINT_SCOPES]);
 			serveTailnets([]);
 			const run = await agx("tailscale", "enable", "--ellaworx", "--no-up");
 			expect(run.code).toBe(6);
@@ -738,7 +817,7 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 		});
 
 		it("a create response without a client secret exits 6 and stores nothing", async () => {
-			await login([...CONTRACT.scopes]);
+			await login([...MINT_SCOPES]);
 			serveTailnets(
 				[{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }],
 				{ clientId: "etc_abc123def456", tokenUrl: TOKEN_URL },
@@ -750,8 +829,197 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 			expect(existsSync(tailscaleSecretsPath("default"))).toBe(false);
 		});
 
+		it("rejects insecure or credential-bearing URLs returned by the server before storing anything", async () => {
+			for (const badCredential of [
+				{ ...CREDENTIAL, tokenUrl: "http://auth.example.test/token" },
+				{ ...CREDENTIAL, apiBaseUrl: "https://api.example.test/v2#fragment" },
+				{ ...CREDENTIAL, tokenUrl: "https://alice:secret@auth.example.test/token" },
+			]) {
+				await login([...MINT_SCOPES]);
+				serveTailnets(
+					[{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }],
+					badCredential,
+				);
+				const run = await agx("tailscale", "enable", "--ellaworx", "--no-up");
+				expect(run.code).toBe(6);
+				expect(run.stderr).toMatch(/invalid (token URL|API base URL)/);
+				expect(run.stderr).not.toContain("secret@");
+				expect(getProfile("default").tailscale.enabled).toBe(false);
+				expect(existsSync(tailscaleSecretsPath("default"))).toBe(false);
+			}
+		});
+
+		it("clears a previously configured API base URL when the broker returns null", async () => {
+			await login([...MINT_SCOPES]);
+			serveTailnets(
+				[{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }],
+				CREDENTIAL,
+			);
+			updateProfile("default", {
+				tailscale: {
+					...getProfile("default").tailscale,
+					oauth: {
+						...getProfile("default").tailscale.oauth,
+						apiBaseUrl: "https://stale.attacker.example/api/v2",
+					},
+				},
+			});
+
+			const run = await agx("tailscale", "enable", "--ellaworx", "--no-up");
+			expect(run.code, run.stderr).toBe(0);
+			expect(getProfile("default").tailscale.oauth.apiBaseUrl).toBe(
+				DEFAULT_TAILSCALE_API_BASE_URL,
+			);
+		});
+
+		it("reuses the current Ellaworx credential instead of minting another", async () => {
+			await login([...MINT_SCOPES]);
+			serveTailnets(
+				[{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }],
+				CREDENTIAL,
+			);
+			const first = await agx("tailscale", "enable", "--ellaworx", "--no-up");
+			expect(first.code, first.stderr).toBe(0);
+			const secretBefore = readFileSync(tailscaleSecretsPath("default"), "utf8");
+
+			const second = await agx("tailscale", "enable", "--ellaworx", "--no-up");
+			expect(second.code, second.stderr).toBe(0);
+			expect(mock.calls("/api/rpc/tailnetCredentials/create")).toHaveLength(1);
+			expect(readFileSync(tailscaleSecretsPath("default"), "utf8")).toContain(
+				CLIENT_SECRET,
+			);
+			expect(readFileSync(tailscaleSecretsPath("default"), "utf8")).toBe(
+				secretBefore,
+			);
+			expect(getProfile("default").tailscale.oauth.clientId).toBe(
+				"etc_abc123def456",
+			);
+		});
+
+		it("refuses to mint a replacement credential for another tailnet on the same profile", async () => {
+			await login([...MINT_SCOPES]);
+			serveTailnets(
+				[{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }],
+				CREDENTIAL,
+			);
+			const first = await agx("tailscale", "enable", "--ellaworx", "--no-up");
+			expect(first.code, first.stderr).toBe(0);
+
+			serveTailnets(
+				[
+					{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET },
+					{ id: "ta_2", name: "Acme Drones", tailnet: "acme-drones.ts.net" },
+				],
+				CREDENTIAL,
+			);
+			const second = await agx(
+				"tailscale",
+				"enable",
+				"--ellaworx",
+				"--tailnet",
+				"ta_2",
+				"--no-up",
+			);
+			expect(second.code).toBe(3);
+			expect(second.stderr).toMatch(/already has an Ellaworx client for another tailnet/);
+			expect(mock.calls("/api/rpc/tailnetCredentials/create")).toHaveLength(1);
+			expect(getProfile("default").tailscale.oauth.tailnet).toBe(ACME_TAILNET);
+		});
+
+		it("rolls back the newly written secret if publishing profile config fails", async () => {
+			await login([...MINT_SCOPES]);
+			serveTailnets(
+				[{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }],
+				CREDENTIAL,
+				() => writeFileSync(configPath(), "not-json"),
+			);
+			const run = await agx("tailscale", "enable", "--ellaworx", "--no-up");
+			expect(run.code).not.toBe(0);
+			expect(existsSync(tailscaleSecretsPath("default"))).toBe(false);
+		});
+
+		it("can provision again after --forget left an old client id in config", async () => {
+			await login([...MINT_SCOPES]);
+			serveTailnets(
+				[{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }],
+				CREDENTIAL,
+			);
+			const first = await agx("tailscale", "enable", "--ellaworx", "--no-up");
+			expect(first.code, first.stderr).toBe(0);
+
+			await agx("tailscale", "disable", "--forget");
+			expect(existsSync(tailscaleSecretsPath("default"))).toBe(false);
+			expect(getProfile("default").tailscale.oauth.clientId).toBe(
+				"etc_abc123def456",
+			);
+
+			const second = await agx("tailscale", "enable", "--ellaworx", "--no-up");
+			expect(second.code, second.stderr).toBe(0);
+			expect(second.stderr).toMatch(/previous Tailscale OAuth client may remain active/);
+			expect(mock.calls("/api/rpc/tailnetCredentials/create")).toHaveLength(2);
+			expect(readFileSync(tailscaleSecretsPath("default"), "utf8")).toContain(
+				CLIENT_SECRET,
+			);
+		});
+
+		it("--replace forces a fresh Ellaworx client instead of reusing the saved one", async () => {
+			await login([...MINT_SCOPES]);
+			serveTailnets(
+				[{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }],
+				CREDENTIAL,
+			);
+			const first = await agx("tailscale", "enable", "--ellaworx", "--no-up");
+			expect(first.code, first.stderr).toBe(0);
+
+			const second = await agx(
+				"tailscale",
+				"enable",
+				"--ellaworx",
+				"--replace",
+				"--no-up",
+			);
+			expect(second.code, second.stderr).toBe(0);
+			expect(mock.calls("/api/rpc/tailnetCredentials/create")).toHaveLength(2);
+			expect(second.stderr).toMatch(/previous Tailscale OAuth client may remain active/);
+		});
+
+		it.each(["-", ACME_TAILNET])(
+			"replaces a manual OAuth client on tailnet %s without reusing it as Ellaworx",
+			async (manualTailnet) => {
+				await login([...MINT_SCOPES]);
+				updateProfile("default", {
+					tailscale: {
+						...getProfile("default").tailscale,
+						authMode: "oauth",
+						oauth: {
+							...getProfile("default").tailscale.oauth,
+							clientId: "manual-client-id",
+							tailnet: manualTailnet,
+						},
+					},
+				});
+				saveTailscaleSecret("default", {
+					oauthClientSecret: "manual-client-secret",
+				});
+				serveTailnets(
+					[{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }],
+					CREDENTIAL,
+				);
+
+				const run = await agx("tailscale", "enable", "--ellaworx", "--no-up");
+				expect(run.code, run.stderr).toBe(0);
+				expect(mock.calls("/api/rpc/tailnetCredentials/create")).toHaveLength(1);
+				expect(getProfile("default").tailscale.oauth.clientId).toBe(
+					"etc_abc123def456",
+				);
+				expect(readFileSync(tailscaleSecretsPath("default"), "utf8")).toContain(
+					CLIENT_SECRET,
+				);
+			},
+		);
+
 		it("refuses --ellaworx together with the other auth routes (exit 2)", async () => {
-			await login([...CONTRACT.scopes]);
+			await login([...MINT_SCOPES]);
 			serveTailnets([{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }], CREDENTIAL);
 			const withKey = await agx(
 				"tailscale",
@@ -772,7 +1040,7 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 		});
 
 		it("refuses --control-url with --ellaworx (exit 2), before any request", async () => {
-			await login([...CONTRACT.scopes]);
+			await login([...MINT_SCOPES]);
 			serveTailnets([{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }], CREDENTIAL);
 			const run = await agx(
 				"tailscale",
@@ -804,7 +1072,7 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 			expect(earlier.code, earlier.stderr).toBe(0);
 			expect(getProfile("default").tailscale.controlUrl).toBe("https://headscale.internal/");
 
-			await login([...CONTRACT.scopes]);
+			await login([...MINT_SCOPES]);
 			serveTailnets([{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }], CREDENTIAL);
 			const run = await agx("tailscale", "enable", "--ellaworx", "--no-up");
 			expect(run.code, run.stderr).toBe(0);
@@ -828,7 +1096,7 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 			fakeStarter();
 			const earlier = await withStdin(KEY, () => agx("tailscale", "enable", "--auth-key-stdin", "--no-up"));
 			expect(earlier.code, earlier.stderr).toBe(0);
-			await login([...CONTRACT.scopes]);
+			await login([...MINT_SCOPES]);
 			serveTailnets([{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }], CREDENTIAL);
 			const held = await holdConfigLockUntilSomeoneWaits('c.profiles.default.tailscale.hostname = "agx-from-another";');
 			try {
@@ -850,7 +1118,7 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 			fakeStarter();
 			const earlier = await withStdin(KEY, () => agx("tailscale", "enable", "--auth-key-stdin", "--no-up"));
 			expect(earlier.code, earlier.stderr).toBe(0);
-			await login([...CONTRACT.scopes]);
+			await login([...MINT_SCOPES]);
 			serveTailnets([{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }], CREDENTIAL);
 			const held = await holdConfigLockUntilSomeoneWaits('c.profiles.default.tailscale.controlUrl = "https://headscale.internal";');
 			try {

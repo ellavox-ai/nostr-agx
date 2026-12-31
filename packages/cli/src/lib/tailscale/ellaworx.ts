@@ -63,9 +63,9 @@ const credentialSchema = z.object({
 	apiBaseUrl: z.string().min(1).nullable().optional(),
 });
 
-/** The server's refusal wrapped so the remedy is a re-login, not a key from
- * Settings: the mint scope comes only with `agx login` (LOGIN-CONTRACT.md
- * §1.11). */
+/** The server's refusal wrapped with a remedy that works for unscoped legacy
+ * keys too: the step-up is skipped when the stored scope list is null, so
+ * "retry the step-up" alone would fail the same way again. */
 function ellaworxError(
 	error: unknown,
 	context: string,
@@ -75,11 +75,11 @@ function ellaworxError(
 	const code = (error as { data?: { code?: unknown } })?.data?.code;
 	if (code === "INSUFFICIENT_SCOPE") {
 		return new AgxCliError(
-			`${context}: the stored login key does not have the \`${TAILNETS_MINT_SCOPE}\` scope, so it cannot mint a tailnet credential.`,
+			`${context}: the server refused this login key for tailnet credential operations; it requires \`${TAILNETS_MINT_SCOPE}\`.`,
 			{
 				exitCode: mapped.exitCode,
 				remediation:
-					"Log in again for a key with the mint scope:\n    agx login --force",
+					"Replace an unscoped or old login with a scoped login, then retry the step-up:\n    agx login --force\n    agx tailscale enable --ellaworx\n  The server must support the tailnet step-up flow.",
 			},
 		);
 	}
@@ -91,6 +91,44 @@ function badShape(context: string): AgxCliError {
 		`${context}: the server's answer has missing or unexpected fields; nothing was stored.`,
 		{ exitCode: EXIT.remote },
 	);
+}
+
+function validateCredentialUrl(value: string, label: string): string {
+	let parsed: URL;
+	try {
+		parsed = new URL(value);
+	} catch {
+		throw new AgxCliError(
+			`tailnetCredentials.create: the server returned an invalid ${label}; it must be an absolute https URL without credentials or a fragment. Nothing was stored.`,
+			{
+				exitCode: EXIT.remote,
+				remediation:
+					"If the server provisioned a credential before returning this answer, remove it in Tailscale administration after the endpoint is corrected.",
+			},
+		);
+	}
+	const rawAuthority = value
+		.trim()
+		.replace(/^[a-z][a-z\d+.-]*:/i, "")
+		.replace(/^[\\/]+/, "")
+		.split(/[\\/?#]/, 1)[0]!;
+	if (
+		parsed.protocol !== "https:" ||
+		parsed.username !== "" ||
+		parsed.password !== "" ||
+		rawAuthority.includes("@") ||
+		value.includes("#")
+	) {
+		throw new AgxCliError(
+			`tailnetCredentials.create: the server returned an invalid ${label}; it must be an absolute https URL without credentials or a fragment. Nothing was stored.`,
+			{
+				exitCode: EXIT.remote,
+				remediation:
+					"If the server provisioned a credential before returning this answer, remove it in Tailscale administration after the endpoint is corrected.",
+			},
+		);
+	}
+	return parsed.href;
 }
 
 /** `tailnets.list` (LOGIN-CONTRACT.md §1.11): the tailnet assignments of the
@@ -140,13 +178,18 @@ export async function createEllaworxTailnetCredential(
 		throw badShape("tailnetCredentials.create");
 	}
 	rememberSecret(parsed.data.clientSecret);
+	const tokenUrl = validateCredentialUrl(parsed.data.tokenUrl, "token URL");
+	const apiBaseUrl =
+		parsed.data.apiBaseUrl === null || parsed.data.apiBaseUrl === undefined
+			? null
+			: validateCredentialUrl(parsed.data.apiBaseUrl, "API base URL");
 	return {
 		name: parsed.data.name ?? null,
 		clientId: parsed.data.clientId,
 		clientSecret: parsed.data.clientSecret,
-		tokenUrl: parsed.data.tokenUrl,
+		tokenUrl,
 		tokenAuth: parsed.data.tokenAuth,
 		tailnet: parsed.data.tailnet,
-		apiBaseUrl: parsed.data.apiBaseUrl ?? null,
+		apiBaseUrl,
 	};
 }

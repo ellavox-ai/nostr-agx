@@ -1,8 +1,9 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { RECENTLY_EXPIRED_MS } from "../commands/login.js";
+import { loginStepUp, RECENTLY_EXPIRED_MS } from "../commands/login.js";
 import { setRpcTimeoutForTests } from "../lib/api.js";
+import { getCredential, setCredential } from "../lib/credentials.js";
 import { fileMode } from "../lib/paths.js";
 import { setRuntimeForTests } from "../lib/runtime.js";
 import {
@@ -15,7 +16,12 @@ import {
 	useClock,
 } from "./helpers.js";
 import { runCli } from "../program.js";
-import { CONTRACT, type MockIndexServer, startMockIndexServer } from "./mock-index-server.js";
+import {
+	CONTRACT,
+	type MockIndexServer,
+	type MockResponse,
+	startMockIndexServer,
+} from "./mock-index-server.js";
 
 /**
  * `agx login` and the commands around it, end to end through the real
@@ -98,6 +104,79 @@ async function loginViaNoWait(...extra: string[]): Promise<CliRun> {
 	return agx("login", "--json", "--no-wait", "--api-base-url", mock.origin, ...extra);
 }
 
+it("rejects a recovered step-up key whose scope or organization does not match", async () => {
+	await loginViaNoWait();
+	const previous = getCredential("default");
+	expect(previous).toBeTruthy();
+	const otherOrganization = {
+		id: "o_other",
+		slug: "other-org",
+		name: "Other Organization",
+	};
+	mock.onTokenPoll = (code) => {
+		if (!code?.scope?.includes("tailnets:mint")) return;
+		const key = mock.addKey({
+			scoped: true,
+			scopes: [...CONTRACT.scopes, "tailnets:mint"],
+			organization: otherOrganization,
+		});
+		setCredential("default", {
+			...previous!,
+			apiKey: key.key,
+			apiKeyId: key.id,
+			organization: otherOrganization,
+			scopes: key.scopes,
+			createdAt: new Date(clock.now() + 1000).toISOString(),
+		});
+		mock.queueToken(
+			structuredClone(CONTRACT.deviceToken.errors.invalid_grant) as MockResponse,
+		);
+	};
+
+	await expect(
+		loginStepUp({
+			profile: "default",
+			apiBaseUrl: mock.origin,
+			org: previous!.organization!.slug,
+			requiredScope: "tailnets:mint",
+			requiredOrganizationId: previous!.organization!.id,
+		}),
+	).rejects.toThrow(/different organization/);
+});
+
+it("rejects a recovered login that did not receive the requested step-up scope", async () => {
+	await loginViaNoWait();
+	const previous = getCredential("default");
+	expect(previous).toBeTruthy();
+	mock.onTokenPoll = (code) => {
+		if (!code?.scope?.includes("tailnets:mint")) return;
+		const key = mock.addKey({
+			scoped: true,
+			scopes: [...CONTRACT.scopes],
+		});
+		setCredential("default", {
+			...previous!,
+			apiKey: key.key,
+			apiKeyId: key.id,
+			scopes: key.scopes,
+			createdAt: new Date(clock.now() + 1000).toISOString(),
+		});
+		mock.queueToken(
+			structuredClone(CONTRACT.deviceToken.errors.invalid_grant) as MockResponse,
+		);
+	};
+
+	await expect(
+		loginStepUp({
+			profile: "default",
+			apiBaseUrl: mock.origin,
+			org: previous!.organization!.slug,
+			requiredScope: "tailnets:mint",
+			requiredOrganizationId: previous!.organization!.id,
+		}),
+	).rejects.toThrow(/does not have the required `tailnets:mint` scope/);
+});
+
 describe("agx login", () => {
 	it("(a) blocking: survives slow_down, stores the key 0600, prints neither key nor device code", async () => {
 		let polls = 0;
@@ -178,10 +257,9 @@ describe("agx login", () => {
 		expect(codeCall?.headers["content-type"]).toBe("application/json");
 		expect(codeCall?.body).toMatchObject({
 			client_id: "agx",
-			// Pinned as a literal, not against the fixture or the scope
-			// constants, so a change to what `agx login` asks for cannot slip
-			// through unnoticed (LOGIN-CONTRACT.md §1.1).
-			scope: "listings:read listings:write domains:read domains:write tailnets:mint",
+			// Ordinary login requests only the least-privilege core scopes;
+			// tailnets:mint is requested later only for the Ellaworx step-up.
+			scope: "listings:read listings:write domains:read domains:write",
 		});
 		for (const call of mock.calls("/api/auth/device/token")) {
 			expect(call.body).toEqual({
