@@ -11,7 +11,7 @@ import {
 	loginStepUp,
 	revokeTemporaryStepUpCredential,
 } from "./login.js";
-import { authError, configError, remoteError, usageError } from "../lib/errors.js";
+import { AgxCliError, authError, configError, remoteError, usageError } from "../lib/errors.js";
 import { heading, info, isJsonMode, json, kv, notice } from "../lib/output.js";
 import { readPromptLine, readSecretLine, stdinIsTTY } from "../lib/stdin.js";
 import {
@@ -263,6 +263,28 @@ async function chooseTailnet(
  * the client secret. Ordinary login is core-scoped; when needed this command
  * requests `tailnets:mint` through a same-organization step-up login.
  */
+/**
+ * The error when the profile update after an Ellaworx secret write failed, and undoing that write
+ * failed too. It names both causes, the update's and the undo's (another command holding the
+ * secrets lock, say), and keeps the undo's own remediation when it has one, such as which lock
+ * file to look at.
+ */
+export function secretRollbackFailed(
+	profileName: string,
+	updateError: unknown,
+	rollbackError: unknown,
+): AgxCliError {
+	const reason = (error: unknown): string =>
+		error instanceof Error ? error.message : String(error);
+	return configError(
+		`Could not update profile "${profileName}": ${reason(updateError)}\n` +
+			`Its previous Tailscale secret file could not be restored either: ${reason(rollbackError)}`,
+		rollbackError instanceof AgxCliError && rollbackError.remediation
+			? rollbackError.remediation
+			: "Check the profile files and permissions before retrying.",
+	);
+}
+
 async function enableViaEllaworx(
 	profileName: string,
 	options: TailscaleEnableOptions,
@@ -483,11 +505,8 @@ async function enableViaEllaworx(
 	} catch (error) {
 		try {
 			rollbackSecret?.();
-		} catch {
-			throw configError(
-				`Could not update profile "${profileName}", and could not restore its previous Tailscale secret file.`,
-				"Check the profile files and permissions before retrying.",
-			);
+		} catch (rollbackError) {
+			throw secretRollbackFailed(profileName, error, rollbackError);
 		}
 		throw error;
 	}
