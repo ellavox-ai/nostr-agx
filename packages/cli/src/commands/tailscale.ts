@@ -52,6 +52,9 @@ export interface TailscaleEnableOptions {
 	/** `--ellaworx`: mint an OAuth client for the organization's Ellaworx
 	 * tailnet with the stored login key (LOGIN-CONTRACT.md §1.11). */
 	ellaworx?: boolean;
+	/** `--replace` (with --ellaworx): mint a new client instead of reusing
+	 * the saved one, e.g. after the old credential was revoked server-side. */
+	replace?: boolean;
 	/** `--tailnet <name>`: which Ellaworx tailnet assignment to mint for
 	 * (name, id or tailnet identifier). `--ellaworx` only. */
 	tailnet?: string;
@@ -132,6 +135,9 @@ function oauthRouteRequested(options: TailscaleEnableOptions): boolean {
  * itself). `--tailnet` belongs to the Ellaworx route only.
  */
 function assertEnableRoute(options: TailscaleEnableOptions): void {
+	if (options.replace && !options.ellaworx) {
+		throw usageError("--replace only applies to --ellaworx.");
+	}
 	if (options.tailnet !== undefined && !options.ellaworx) {
 		throw usageError(
 			"--tailnet only applies to --ellaworx, which picks the tailnet to mint a credential for.",
@@ -312,56 +318,46 @@ async function enableViaEllaworx(
 	const selected = await chooseTailnet(tailnets, options.tailnet);
 	const oauth = profileBefore.tailscale.oauth;
 	const storedEllaworx = secretBefore.ellaworxCredential;
-	const hasExistingOAuthClient = Boolean(
-		oauth.clientId || secretBefore.oauthClientSecret,
+	// Only a client this CLI provisioned — one recorded, with its secret, in
+	// tailscale.json — may be reused. A client id left in config.json (for
+	// example by `tailscale disable --forget`, which deletes the secret file)
+	// has nothing to reuse: the secret is shown once and cannot be restored,
+	// so a fresh client is provisioned instead.
+	const reusableEllaworx = Boolean(
+		storedEllaworx && oauth.clientId && secretBefore.oauthClientSecret,
 	);
-	if (storedEllaworx && !hasExistingOAuthClient) {
+	if (
+		reusableEllaworx &&
+		!options.replace &&
+		(storedEllaworx!.loginApiBaseUrl !== entry.apiBaseUrl ||
+			storedEllaworx!.organizationId !== (entry.organization?.id ?? null))
+	) {
 		throw configError(
-			`Profile "${profileName}" has a record of an earlier Ellaworx credential but its client details are missing; refusing to mint a replacement that cannot be revoked here.`,
-			"Restore the previous client details or use a new profile.",
+			`Profile "${profileName}" has an Ellaworx OAuth client from a different login origin or organization.`,
+			"Use a separate profile or pass --replace if the old credential is no longer needed.",
 		);
 	}
 	if (
-		hasExistingOAuthClient &&
-		(!oauth.clientId || !secretBefore.oauthClientSecret)
+		reusableEllaworx &&
+		!options.replace &&
+		options.tailnet !== undefined &&
+		options.tailnet !== storedEllaworx!.tailnet
 	) {
 		throw configError(
-			`Profile "${profileName}" has an existing Tailscale OAuth client without its complete local credentials; refusing to mint a replacement that cannot be revoked here.`,
-			"Restore the missing client secret or use a new profile.",
-		);
-	}
-	if (
-		storedEllaworx &&
-		(storedEllaworx.loginApiBaseUrl !== entry.apiBaseUrl ||
-			storedEllaworx.organizationId !== (entry.organization?.id ?? null))
-	) {
-		throw configError(
-			`Profile "${profileName}" has an Ellaworx OAuth client from a different login origin or organization; refusing to mint a replacement that cannot be revoked here.`,
-			"Use a separate profile or revoke the previous credential in the Tailscale administration console.",
-		);
-	}
-	if (
-		hasExistingOAuthClient &&
-		(oauth.tailnet !== selected.tailnet ||
-			(storedEllaworx && storedEllaworx.tailnet !== selected.tailnet))
-	) {
-		throw configError(
-			`Profile "${profileName}" already has an OAuth client for a different tailnet; refusing to leave it orphaned by minting a replacement.`,
-			"Use a separate profile for another tailnet or revoke the existing credential in the Tailscale administration console.",
+			`Profile "${profileName}" already has an Ellaworx client for another tailnet.`,
+			"Use a separate profile or pass --replace if the old credential is no longer needed.",
 		);
 	}
 	let credential: EllaworxTailnetCredential;
-	if (hasExistingOAuthClient) {
+	if (reusableEllaworx && !options.replace) {
 		credential = {
 			name: null,
 			clientId: oauth.clientId!,
 			clientSecret: secretBefore.oauthClientSecret!,
 			tokenUrl: oauth.tokenUrl,
 			tokenAuth: oauth.tokenAuth,
-			tailnet: oauth.tailnet,
-			apiBaseUrl: storedEllaworx
-				? storedEllaworx.apiBaseUrl
-				: oauth.apiBaseUrl,
+			tailnet: storedEllaworx!.tailnet,
+			apiBaseUrl: storedEllaworx!.apiBaseUrl,
 		};
 	} else {
 		credential = await createEllaworxTailnetCredential(target, {
@@ -369,6 +365,7 @@ async function enableViaEllaworx(
 			hostLabel: hostname(),
 		});
 	}
+	const replacedExisting = Boolean(storedEllaworx);
 
 	let clearedControlUrl: string | null = null;
 	const rollbackSecret = writeEllaworxCredentialSecretFirst(
@@ -443,6 +440,11 @@ async function enableViaEllaworx(
 	if (clearedControlUrl) {
 		info(
 			`Cleared the stored control server (${clearedControlUrl}): an Ellaworx tailnet joins through Tailscale's own control plane.`,
+		);
+	}
+	if (replacedExisting) {
+		notice(
+			"The previous Tailscale OAuth client may remain active. Revoke it in Tailscale administration if it is no longer needed.",
 		);
 	}
 

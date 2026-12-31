@@ -867,7 +867,7 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 				"--no-up",
 			);
 			expect(second.code).toBe(3);
-			expect(second.stderr).toMatch(/refusing to leave it orphaned/);
+			expect(second.stderr).toMatch(/already has an Ellaworx client for another tailnet/);
 			expect(mock.calls("/api/rpc/tailnetCredentials/create")).toHaveLength(1);
 			expect(getProfile("default").tailscale.oauth.tailnet).toBe(ACME_TAILNET);
 		});
@@ -882,6 +882,50 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 			const run = await agx("tailscale", "enable", "--ellaworx", "--no-up");
 			expect(run.code).not.toBe(0);
 			expect(existsSync(tailscaleSecretsPath("default"))).toBe(false);
+		});
+
+		it("can provision again after --forget left an old client id in config", async () => {
+			await login([...MINT_SCOPES]);
+			serveTailnets(
+				[{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }],
+				CREDENTIAL,
+			);
+			const first = await agx("tailscale", "enable", "--ellaworx", "--no-up");
+			expect(first.code, first.stderr).toBe(0);
+
+			await agx("tailscale", "disable", "--forget");
+			expect(existsSync(tailscaleSecretsPath("default"))).toBe(false);
+			expect(getProfile("default").tailscale.oauth.clientId).toBe(
+				"etc_abc123def456",
+			);
+
+			const second = await agx("tailscale", "enable", "--ellaworx", "--no-up");
+			expect(second.code, second.stderr).toBe(0);
+			expect(mock.calls("/api/rpc/tailnetCredentials/create")).toHaveLength(2);
+			expect(readFileSync(tailscaleSecretsPath("default"), "utf8")).toContain(
+				CLIENT_SECRET,
+			);
+		});
+
+		it("--replace forces a fresh Ellaworx client instead of reusing the saved one", async () => {
+			await login([...MINT_SCOPES]);
+			serveTailnets(
+				[{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }],
+				CREDENTIAL,
+			);
+			const first = await agx("tailscale", "enable", "--ellaworx", "--no-up");
+			expect(first.code, first.stderr).toBe(0);
+
+			const second = await agx(
+				"tailscale",
+				"enable",
+				"--ellaworx",
+				"--replace",
+				"--no-up",
+			);
+			expect(second.code, second.stderr).toBe(0);
+			expect(mock.calls("/api/rpc/tailnetCredentials/create")).toHaveLength(2);
+			expect(second.stderr).toMatch(/previous Tailscale OAuth client may remain active/);
 		});
 
 		it("refuses --ellaworx together with the other auth routes (exit 2)", async () => {
