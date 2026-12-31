@@ -184,11 +184,14 @@ agx tailscale up
 ```
 
 Ordinary `agx login` keys have only the core scopes. When needed, this command
-requests `tailnets:mint` through a step-up login for the same organization.
-An existing client for the selected tailnet is reused; switching an existing
-profile to another tailnet is refused because the server API has no client
-revocation procedure. A server that predates the mint endpoints cannot perform
-the step-up, and an organization with no tailnet assigned exits 6.
+requests `tailnets:mint` through a same-organization step-up login, uses that
+key only in memory, and revokes it after provisioning. A saved Ellaworx client
+for the selected tailnet is reused. Manual OAuth clients are not treated as
+Ellaworx clients. `--replace` forces a new client, but since the server API has
+no client-revocation procedure, the old one may remain active and should be
+revoked in Tailscale administration. A server that predates the mint endpoints
+cannot perform the step-up, and an organization with no tailnet assigned exits
+6.
 
 ## Routing scope
 

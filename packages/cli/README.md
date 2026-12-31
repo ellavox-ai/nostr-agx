@@ -324,19 +324,23 @@ agx tailscale enable --ellaworx
 agx tailscale up
 ```
 
-`--ellaworx` lists the tailnet assignments of your organization
+`--ellaworx` reuses a saved Ellaworx client for the selected tailnet. If there
+is no reusable client, it lists the organization's assignments
 (`tailnets.list`), asks which one to join if there is more than one (pick with
-`--tailnet <name>` when scripting), then mints a client (`tailnetCredentials.create`)
-and stores its id in the profile and secret in `tailscale.json` (mode `0600`).
-If the profile already has a client for that tailnet, the command reuses it
-instead of minting another. Since the API does not currently revoke clients,
-using a different tailnet in the same profile is refused; use another profile
-or revoke the old client in Tailscale administration first.
+`--tailnet <name>` when scripting), then mints a client
+(`tailnetCredentials.create`) and stores its id in the profile and secret in
+`tailscale.json` (mode `0600`). Manual OAuth clients are not treated as
+Ellaworx clients. `--replace` forces a new client; since the API does not
+currently revoke clients, the old one may remain active and should be revoked
+in Tailscale administration.
 
 - Ordinary `agx login` keys have only the four core scopes. When Ellaworx
-  Tailscale needs `tailnets:mint`, the command starts a step-up login for the
-  same organization. If the server refuses that scope, the existing login is
-  kept.
+  Tailscale needs `tailnets:mint`, the command starts a same-organization
+  step-up login. Its key is used in memory and revoked after provisioning; it
+  does not replace the ordinary profile login. If the server refuses the
+  scope, the existing login is kept.
+- If an older agx version stored a login key with `tailnets:mint`, run
+  `agx login --force` once to replace it with a core-scoped key.
 - The server-returned OAuth token and API base URLs must be HTTPS and contain
   no credentials or fragments. A `null` API base resets to Tailscale's default.
 - The client secret is written before profile config; if the config update
