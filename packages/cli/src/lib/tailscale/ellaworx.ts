@@ -63,9 +63,9 @@ const credentialSchema = z.object({
 	apiBaseUrl: z.string().min(1).nullable().optional(),
 });
 
-/** The server's refusal wrapped so the remedy is a re-login, not a key from
- * Settings: the mint scope comes only with `agx login` (LOGIN-CONTRACT.md
- * §1.11). */
+/** The server's refusal wrapped with a remedy that works for unscoped legacy
+ * keys too: the step-up is skipped when the stored scope list is null, so
+ * "retry the step-up" alone would fail the same way again. */
 function ellaworxError(
 	error: unknown,
 	context: string,
@@ -79,7 +79,7 @@ function ellaworxError(
 			{
 				exitCode: mapped.exitCode,
 				remediation:
-					"Check that the login belongs to an active organization member and that this server supports the tailnet step-up flow, then retry:\n    agx tailscale enable --ellaworx",
+					"Replace an unscoped or old login with a scoped login, then retry the step-up:\n    agx login --force\n    agx tailscale enable --ellaworx\n  The server must support the tailnet step-up flow.",
 			},
 		);
 	}

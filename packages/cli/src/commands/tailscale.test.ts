@@ -758,7 +758,7 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 			const run = await agx("tailscale", "enable", "--ellaworx", "--no-up");
 			expect(run.code).toBe(4);
 			expect(run.stderr).toContain(TAILNETS_MINT_SCOPE);
-			expect(run.stderr).toMatch(/tailscale enable --ellaworx/);
+			expect(run.stderr).toMatch(/agx login --force/);
 		});
 
 		it("an organization with no tailnet assigned exits 6", async () => {
