@@ -33,7 +33,6 @@ import {
 	loadPendingLogin,
 	type PendingLogin,
 	type PollOutcome,
-	type DeviceTokenSuccess,
 	pollDeviceToken,
 	removePendingLogin,
 	requestDeviceCode,
@@ -89,6 +88,8 @@ export interface LoginOptions {
 	requiredScope?: string;
 	/** Internal: a step-up must not move this profile to another organization. */
 	requiredOrganizationId?: string;
+	/** Internal: return the approved key without persisting or replacing login. */
+	temporaryCredential?: boolean;
 	/** Internal: avoid emitting a second success document from a parent command. */
 	suppressResult?: boolean;
 }
@@ -106,6 +107,13 @@ export interface LoginResult {
 	scopes: string[];
 	expiresAt: string | null;
 	apiKeyId: string | null;
+}
+
+export interface StepUpLoginResult {
+	credential: CredentialEntry;
+	/** False when another process already stored the matching credential, so
+	 * it is not ours to revoke. */
+	temporary: boolean;
 }
 
 /**
@@ -493,29 +501,43 @@ async function revokeReplacedKey(old: CredentialEntry): Promise<void> {
  * discarded credential behind on the server. */
 async function revokeUnstoredStepUpKey(
 	base: string,
-	token: DeviceTokenSuccess,
+	apiKey: string,
+	apiKeyId: string,
 ): Promise<void> {
-	rememberSecret(token.access_token);
+	rememberSecret(apiKey);
 	const origin = originOf(base);
 	if (!origin) {
 		notice(
-			`Could not revoke an unstored step-up key (${token.api_key_id}); revoke it in Settings → API keys.`,
+			`Could not revoke an unstored step-up key (${apiKeyId}); revoke it in Settings → API keys.`,
 		);
 		return;
 	}
 	try {
 		const client = createApiClient(
-			{ baseUrl: origin, apiKey: token.access_token },
+			{ baseUrl: origin, apiKey },
 			{ timeoutMs: BEST_EFFORT_RPC_TIMEOUT_MS },
 		);
-		await client.prm.apiKeys.delete({ apiKeyId: token.api_key_id });
+		await client.prm.apiKeys.delete({ apiKeyId });
 	} catch (error) {
 		if (!isKeyRejected(error)) {
 			notice(
-				`Could not revoke an unstored step-up key (${token.api_key_id}); revoke it in Settings → API keys.`,
+				`Could not revoke an unstored step-up key (${apiKeyId}); revoke it in Settings → API keys.`,
 			);
 		}
 	}
+}
+
+/** Revoke a step-up key that was used in memory only and never stored. */
+export async function revokeTemporaryStepUpCredential(
+	entry: CredentialEntry,
+): Promise<void> {
+	if (!entry.apiKeyId) {
+		notice(
+			"Could not identify the temporary step-up key to revoke; remove it from Settings → API keys if it remains active.",
+		);
+		return;
+	}
+	await revokeUnstoredStepUpKey(entry.apiBaseUrl, entry.apiKey, entry.apiKeyId);
 }
 
 function validateFlags(options: LoginOptions): void {
@@ -533,7 +555,9 @@ function validateFlags(options: LoginOptions): void {
 	}
 }
 
-export async function loginCommand(options: LoginOptions): Promise<void> {
+async function runLoginCommand(
+	options: LoginOptions,
+): Promise<CredentialEntry | null> {
 	validateFlags(options);
 	const rt = runtime();
 	const profileName = resolveProfileName(options.profile);
@@ -578,7 +602,7 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
 				result.user.email = principal.user.emailMasked;
 			}
 			report(result, options);
-			return;
+			return options.temporaryCredential ? existing : null;
 		}
 	}
 
@@ -616,7 +640,7 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
 		const done = finishedElsewhere(profileName, base, pending);
 		if (done) {
 			reportFinished(profileName, base, done, options);
-			return;
+			return null;
 		}
 		throw authError(
 			"The login code expired before it was approved.",
@@ -740,7 +764,7 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
 		}
 		removePendingLogin(profileName);
 		reportFinished(profileName, base, entry, options);
-		return;
+		return options.temporaryCredential ? entry : null;
 	}
 
 	// 7. Store the key, point the profile at this server and org, clean up.
@@ -749,7 +773,11 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
 		options.requiredOrganizationId &&
 		token.organization.id !== options.requiredOrganizationId
 	) {
-		await revokeUnstoredStepUpKey(base, token);
+		await revokeUnstoredStepUpKey(
+			base,
+			token.access_token,
+			token.api_key_id,
+		);
 		removePendingLogin(profileName);
 		throw authError(
 			"The step-up login was approved for a different organization; the previous login remains active.",
@@ -760,7 +788,11 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
 		options.requiredScope &&
 		!(token.scope ?? "").split(/\s+/).includes(options.requiredScope)
 	) {
-		await revokeUnstoredStepUpKey(base, token);
+		await revokeUnstoredStepUpKey(
+			base,
+			token.access_token,
+			token.api_key_id,
+		);
 		removePendingLogin(profileName);
 		throw authError(
 			`The approved login did not include the required \`${options.requiredScope}\` scope; the previous login remains active.`,
@@ -789,6 +821,12 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
 				: null),
 		createdAt: iso(now),
 	};
+	if (options.temporaryCredential) {
+		// A step-up key is handed back in memory only: it never replaces the
+		// profile's ordinary login, and the caller revokes it when done.
+		removePendingLogin(profileName);
+		return entry;
+	}
 	const previous = getCredential(profileName);
 	const legacyKey = getProfile(profileName).apiKey;
 	setCredential(profileName, entry);
@@ -832,4 +870,29 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
 	if (replaced && replaced.source === "login") {
 		await revokeReplacedKey(replaced);
 	}
+	return null;
+}
+
+export async function loginCommand(options: LoginOptions): Promise<void> {
+	await runLoginCommand(options);
+}
+
+/** Request a scoped device login without replacing the profile's saved key.
+ * The approved key is returned in memory only; the caller revokes it when
+ * done. Null when the login completed without a new key being issued. */
+export async function loginStepUp(
+	options: Omit<LoginOptions, "temporaryCredential" | "suppressResult">,
+): Promise<StepUpLoginResult | null> {
+	const profileName = resolveProfileName(options.profile);
+	const credential = await runLoginCommand({
+		...options,
+		temporaryCredential: true,
+		suppressResult: true,
+	});
+	if (!credential) return null;
+	const stored = getCredential(profileName);
+	return {
+		credential,
+		temporary: stored?.apiKey !== credential.apiKey,
+	};
 }

@@ -7,7 +7,10 @@ import {
 	updateProfile,
 } from "../lib/config.js";
 import { getCredential } from "../lib/credentials.js";
-import { loginCommand } from "./login.js";
+import {
+	loginStepUp,
+	revokeTemporaryStepUpCredential,
+} from "./login.js";
 import { authError, configError, remoteError, usageError } from "../lib/errors.js";
 import { heading, info, isJsonMode, json, kv, notice } from "../lib/output.js";
 import { readPromptLine, readSecretLine, stdinIsTTY } from "../lib/stdin.js";
@@ -52,8 +55,7 @@ export interface TailscaleEnableOptions {
 	/** `--ellaworx`: mint an OAuth client for the organization's Ellaworx
 	 * tailnet with the stored login key (LOGIN-CONTRACT.md §1.11). */
 	ellaworx?: boolean;
-	/** `--replace` (with --ellaworx): mint a new client instead of reusing
-	 * the saved one, e.g. after the old credential was revoked server-side. */
+	/** `--replace`: mint a new Ellaworx client instead of reusing the stored one. */
 	replace?: boolean;
 	/** `--tailnet <name>`: which Ellaworx tailnet assignment to mint for
 	 * (name, id or tailnet identifier). `--ellaworx` only. */
@@ -265,67 +267,12 @@ async function enableViaEllaworx(
 	profileName: string,
 	options: TailscaleEnableOptions,
 ): Promise<void> {
-	// A config.json that cannot be read stops the command here, before anything
-	// is minted. The copy that is changed is read later, under the lock.
-	getProfile(profileName);
-	let entry = getCredential(profileName);
-	if (!entry) {
-		throw authError(
-			`Profile "${profileName}" has no stored login, and --ellaworx mints the tailnet credential with it.`,
-			"agx login",
-		);
-	}
-	if (
-		entry.scopes !== null &&
-		!entry.scopes.includes(TAILNETS_MINT_SCOPE)
-	) {
-		if (!entry.organization?.id || !entry.organization.slug) {
-			throw authError(
-				`The stored login for profile "${profileName}" does not identify an organization for a safe permission step-up.`,
-				"Run `agx login` for the intended organization, then retry `agx tailscale enable --ellaworx`.",
-			);
-		}
-		await loginCommand({
-			profile: profileName,
-			apiBaseUrl: entry.apiBaseUrl,
-			org: entry.organization?.slug,
-			requiredScope: TAILNETS_MINT_SCOPE,
-			requiredOrganizationId: entry.organization.id,
-			suppressResult: true,
-		});
-		const upgraded = getCredential(profileName);
-		if (!upgraded || !upgraded.scopes?.includes(TAILNETS_MINT_SCOPE)) {
-			throw authError(
-				`The step-up login for profile "${profileName}" did not grant the \`${TAILNETS_MINT_SCOPE}\` scope.`,
-				"Retry `agx tailscale enable --ellaworx` and approve the requested permission.",
-			);
-		}
-		entry = upgraded;
-	}
-
-	// The key goes to the origin it was issued for, never to whatever the
-	// profile currently points at.
-	const target = { baseUrl: entry.apiBaseUrl, apiKey: entry.apiKey };
-	const tailnets = await listEllaworxTailnets(target);
-	if (tailnets.length === 0) {
-		throw remoteError(
-			`The organization${entry.organization ? ` "${entry.organization.slug}"` : ""} has no Ellaworx tailnet assigned.`,
-			"An organization admin assigns one in the Ellaworx console; then re-run:\n    agx tailscale enable --ellaworx",
-		);
-	}
 	const profileBefore = getProfile(profileName);
 	const secretBefore = loadTailscaleSecret(profileName);
-	const selected = await chooseTailnet(tailnets, options.tailnet);
 	const oauth = profileBefore.tailscale.oauth;
 	const storedEllaworx = secretBefore.ellaworxCredential;
-	// Only a client this CLI provisioned — one recorded, with its secret, in
-	// tailscale.json — may be reused, and only when the profile's OAuth settings
-	// still match what the mint answer said. A client set up with the manual
-	// --oauth-client-id route is not an Ellaworx client: it is replaced, not
-	// silently adopted. A client id left in config.json (for example by
-	// `tailscale disable --forget`, which deletes the secret file) has nothing
-	// to reuse: the secret is shown once and cannot be restored, so a fresh
-	// client is provisioned instead.
+	let entry = getCredential(profileName);
+	let credential: EllaworxTailnetCredential;
 	const reusableEllaworx = Boolean(
 		storedEllaworx &&
 			oauth.clientId &&
@@ -336,30 +283,33 @@ async function enableViaEllaworx(
 			oauth.tokenAuth === storedEllaworx.tokenAuth &&
 			oauth.apiBaseUrl === storedEllaworx.apiBaseUrl,
 	);
-	if (
-		reusableEllaworx &&
-		!options.replace &&
-		(storedEllaworx!.loginApiBaseUrl !== entry.apiBaseUrl ||
-			storedEllaworx!.organizationId !== (entry.organization?.id ?? null))
-	) {
-		throw configError(
-			`Profile "${profileName}" has an Ellaworx OAuth client from a different login origin or organization.`,
-			"Use a separate profile or pass --replace if the old credential is no longer needed.",
-		);
-	}
-	if (
-		reusableEllaworx &&
-		!options.replace &&
-		options.tailnet !== undefined &&
-		options.tailnet !== storedEllaworx!.tailnet
-	) {
-		throw configError(
-			`Profile "${profileName}" already has an Ellaworx client for another tailnet.`,
-			"Use a separate profile or pass --replace if the old credential is no longer needed.",
-		);
-	}
-	let credential: EllaworxTailnetCredential;
+	let reused = false;
+	let replacedExisting = false;
+	let temporaryStepUp: Awaited<ReturnType<typeof loginStepUp>> = null;
+	let mintEntry = entry;
+
+	// A prior Ellaworx client is the only OAuth client this route reuses. Manual
+	// OAuth settings, or a stale id left after --forget, do not block provisioning.
 	if (reusableEllaworx && !options.replace) {
+		if (
+			entry &&
+			(storedEllaworx!.loginApiBaseUrl !== entry.apiBaseUrl ||
+				storedEllaworx!.organizationId !== (entry.organization?.id ?? null))
+		) {
+			throw configError(
+				`Profile "${profileName}" has an Ellaworx OAuth client from a different login origin or organization.`,
+				"Use a separate profile or pass --replace if the old credential is no longer needed.",
+			);
+		}
+		if (
+			options.tailnet !== undefined &&
+			options.tailnet !== storedEllaworx!.tailnet
+		) {
+			throw configError(
+				`Profile "${profileName}" already has an Ellaworx client for another tailnet.`,
+				"Use a separate profile or pass --replace if the old credential is no longer needed.",
+			);
+		}
 		credential = {
 			name: null,
 			clientId: oauth.clientId!,
@@ -369,6 +319,7 @@ async function enableViaEllaworx(
 			tailnet: storedEllaworx!.tailnet,
 			apiBaseUrl: storedEllaworx!.apiBaseUrl,
 		};
+		reused = true;
 	} else {
 		if (
 			storedEllaworx &&
@@ -381,29 +332,120 @@ async function enableViaEllaworx(
 				"Restore the saved client settings or pass --replace to mint a replacement.",
 			);
 		}
-		credential = await createEllaworxTailnetCredential(target, {
-			tailnet: selected.tailnet,
-			hostLabel: hostname(),
-		});
+		if (!entry) {
+			throw authError(
+				`Profile "${profileName}" has no stored login, and --ellaworx needs it to provision a tailnet client.`,
+				"agx login",
+			);
+		}
+		if (
+			storedEllaworx &&
+			!options.replace &&
+			(entry.apiBaseUrl !== storedEllaworx.loginApiBaseUrl ||
+				entry.organization?.id !== storedEllaworx.organizationId)
+		) {
+			throw configError(
+				`Profile "${profileName}" has an Ellaworx OAuth client from a different login origin or organization.`,
+				"Use a separate profile or pass --replace if the old credential is no longer needed.",
+			);
+		}
+		if (
+			storedEllaworx &&
+			!options.replace &&
+			options.tailnet !== undefined &&
+			options.tailnet !== storedEllaworx.tailnet
+		) {
+			throw configError(
+				`Profile "${profileName}" already has an Ellaworx client for another tailnet.`,
+				"Use a separate profile or pass --replace if the old credential is no longer needed.",
+			);
+		}
+		if (
+			entry.scopes !== null &&
+			!entry.scopes.includes(TAILNETS_MINT_SCOPE)
+		) {
+			if (!entry.organization?.id || !entry.organization.slug) {
+				throw authError(
+					`The stored login for profile "${profileName}" does not identify an organization for a safe permission step-up.`,
+					"Run `agx login` for the intended organization, then retry `agx tailscale enable --ellaworx`.",
+				);
+			}
+			temporaryStepUp = await loginStepUp({
+				profile: profileName,
+				apiBaseUrl: entry.apiBaseUrl,
+				org: entry.organization.slug,
+				requiredScope: TAILNETS_MINT_SCOPE,
+				requiredOrganizationId: entry.organization.id,
+			});
+			if (
+				!temporaryStepUp ||
+				!temporaryStepUp.credential.scopes?.includes(TAILNETS_MINT_SCOPE) ||
+				temporaryStepUp.credential.organization?.id !== entry.organization.id
+			) {
+				if (temporaryStepUp?.temporary) {
+					await revokeTemporaryStepUpCredential(
+						temporaryStepUp.credential,
+					);
+				}
+				throw authError(
+					`The step-up login for profile "${profileName}" did not grant the required scope to the same organization.`,
+					"Retry `agx tailscale enable --ellaworx` and approve the requested permission.",
+				);
+			}
+			mintEntry = temporaryStepUp.credential;
+			if (!temporaryStepUp.temporary) temporaryStepUp = null;
+		}
+		// The key goes only to the API origin that issued it. A step-up key
+		// stays in memory and is revoked once the client is provisioned.
+		const target = {
+			baseUrl: mintEntry!.apiBaseUrl,
+			apiKey: mintEntry!.apiKey,
+		};
+		try {
+			const tailnets = await listEllaworxTailnets(target);
+			if (tailnets.length === 0) {
+				throw remoteError(
+					`The organization${mintEntry!.organization ? ` "${mintEntry!.organization.slug}"` : ""} has no Ellaworx tailnet assigned.`,
+					"An organization admin assigns one in the Ellaworx console; then re-run:\n    agx tailscale enable --ellaworx",
+				);
+			}
+			const selected = await chooseTailnet(
+				tailnets,
+				options.tailnet ??
+					(storedEllaworx && !options.replace
+						? storedEllaworx.tailnet
+						: undefined),
+			);
+			credential = await createEllaworxTailnetCredential(target, {
+				tailnet: selected.tailnet,
+				hostLabel: hostname(),
+			});
+		} finally {
+			if (temporaryStepUp) {
+				await revokeTemporaryStepUpCredential(temporaryStepUp.credential);
+			}
+		}
+		replacedExisting = Boolean(storedEllaworx || oauth.clientId);
 	}
-	const replacedExisting = Boolean(storedEllaworx || oauth.clientId);
 
 	let clearedControlUrl: string | null = null;
-	const rollbackSecret = writeEllaworxCredentialSecretFirst(
-		profileName,
-		credential.clientSecret,
-		{
-			loginApiBaseUrl: entry.apiBaseUrl,
-			organizationId: entry.organization?.id ?? null,
-			clientId: credential.clientId,
-			tailnet: credential.tailnet,
-			tokenUrl: credential.tokenUrl,
-			tokenAuth:
-				credential.tokenAuth ?? profileBefore.tailscale.oauth.tokenAuth,
-			apiBaseUrl:
-				credential.apiBaseUrl ?? DEFAULT_TAILSCALE_API_BASE_URL,
-		},
-	);
+	const rollbackSecret = reused
+		? undefined
+		: writeEllaworxCredentialSecretFirst(
+				profileName,
+				credential.clientSecret,
+				{
+					loginApiBaseUrl: mintEntry!.apiBaseUrl,
+					organizationId: mintEntry!.organization?.id ?? null,
+					clientId: credential.clientId,
+					tailnet: credential.tailnet,
+					tokenUrl: credential.tokenUrl,
+					tokenAuth:
+						credential.tokenAuth ?? profileBefore.tailscale.oauth.tokenAuth,
+					apiBaseUrl:
+						credential.apiBaseUrl ?? DEFAULT_TAILSCALE_API_BASE_URL,
+				},
+			);
 	let next: ReturnType<typeof updateProfile>;
 	try {
 		next = updateProfile(profileName, (profile) => {
@@ -440,7 +482,7 @@ async function enableViaEllaworx(
 		});
 	} catch (error) {
 		try {
-			rollbackSecret();
+			rollbackSecret?.();
 		} catch {
 			throw configError(
 				`Could not update profile "${profileName}", and could not restore its previous Tailscale secret file.`,
@@ -630,7 +672,12 @@ export async function tailscaleEnableCommand(
 	if (authKey || oauthSecret) {
 		saveTailscaleSecret(profileName, {
 			...(authKey ? { authKey } : {}),
-			...(oauthSecret ? { oauthClientSecret: oauthSecret } : {}),
+			...(oauthSecret
+				? {
+						oauthClientSecret: oauthSecret,
+						ellaworxCredential: null,
+					}
+				: {}),
 		});
 	}
 

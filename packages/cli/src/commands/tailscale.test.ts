@@ -669,7 +669,7 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 			expect(mock.calls("/api/rpc/tailnets/list")).toHaveLength(0);
 		});
 
-		it("requests tailnets:mint through a step-up only when --ellaworx needs it", async () => {
+		it("requests tailnets:mint temporarily only when --ellaworx needs it", async () => {
 			await login([...CONTRACT.scopes]);
 			serveTailnets(
 				[{ id: "ta_1", name: "Acme Robots", tailnet: ACME_TAILNET }],
@@ -693,8 +693,13 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 					scope: expect.stringContaining(TAILNETS_MINT_SCOPE),
 					org_hint: "acme-robotics",
 				});
-				expect(mock.keys[0]?.revoked).toBe(true);
+				// The ordinary login key stays; the mint-scoped step-up key was
+				// revoked after the client was provisioned.
+				expect(mock.keys[0]?.revoked).toBe(false);
 				expect(mock.keys[1]?.scopes).toContain(TAILNETS_MINT_SCOPE);
+				expect(mock.keys[1]?.revoked).toBe(true);
+				expect(getCredential("default")?.apiKey).toBe(mock.keys[0]?.key);
+				expect(getCredential("default")?.scopes).toEqual(CONTRACT.scopes);
 				expect(mock.calls("/api/rpc/tailnets/list")).toHaveLength(1);
 				expect(jsonDocuments(run.stdout)).toHaveLength(1);
 			} finally {
@@ -837,7 +842,7 @@ describe("agx tailscale enable --ellaworx (mint the OAuth client with the login 
 			expect(readFileSync(tailscaleSecretsPath("default"), "utf8")).toContain(
 				CLIENT_SECRET,
 			);
-			expect(readFileSync(tailscaleSecretsPath("default"), "utf8")).not.toBe(
+			expect(readFileSync(tailscaleSecretsPath("default"), "utf8")).toBe(
 				secretBefore,
 			);
 			expect(getProfile("default").tailscale.oauth.clientId).toBe(
