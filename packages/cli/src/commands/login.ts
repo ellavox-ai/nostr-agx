@@ -762,6 +762,24 @@ async function runLoginCommand(
 				rerunCommand(wait),
 			);
 		}
+		if (
+			options.requiredOrganizationId &&
+			entry.organization?.id !== options.requiredOrganizationId
+		) {
+			throw authError(
+				"The completed step-up login belongs to a different organization.",
+				"Retry the step-up and approve it for the organization already linked to this profile.",
+			);
+		}
+		if (
+			options.requiredScope &&
+			!entry.scopes?.includes(options.requiredScope)
+		) {
+			throw authError(
+				`The completed step-up login does not have the required \`${options.requiredScope}\` scope.`,
+				"Retry the step-up and approve the requested permission.",
+			);
+		}
 		removePendingLogin(profileName);
 		reportFinished(profileName, base, entry, options);
 		return options.temporaryCredential ? entry : null;
