@@ -1,10 +1,11 @@
-import type { AgxIncomingMessage, AgxIncomingReceipt } from "@nostr-agx/core";
+import { type AgxIncomingMessage, type AgxIncomingReceipt, type AgxLogger, type AgxTransport, TASK_CONTENT_TYPE } from "@nostr-agx/core";
 import kleur from "kleur";
 import { MAX_WRAP_BACKDATE_SEC } from "@nostr-agx/nostr";
+import { effectiveProfile } from "./config.js";
 import { neutralizeControls } from "./inbound-lines.js";
 import { shortNpub } from "./output.js";
-import { toDisplayNpub } from "./peer.js";
-import type { MessageStore } from "./store/message-store.js";
+import { toDisplayNpub, toHexPubkey } from "./peer.js";
+import type { MessageStore, OwedReadReceipt } from "./store/message-store.js";
 import type { HoldResult, StoredMessage } from "./store/types.js";
 import { renderMessageLines } from "./threads.js";
 
@@ -72,7 +73,7 @@ const CLOCK_SKEW_SEC = 120;
  * (a far-past or far-future claim) would reorder history or break the date, so the
  * transport time is used.
  */
-function messageTime(msg: AgxIncomingMessage, now: Date): string {
+function messageTime(msg: Pick<AgxIncomingMessage, "createdAt" | "sentAt">, now: Date): string {
 	const claimed = msg.sentAt;
 	const nowSec = Math.floor(now.getTime() / 1000);
 	const plausible =
@@ -84,6 +85,165 @@ function messageTime(msg: AgxIncomingMessage, now: Date): string {
 }
 
 /**
+ * Tells the sender of a plain message that it arrived, if this profile opted in
+ * with `readReceipts`. The setting is read at send time, so turning it off stops
+ * a process that is already running, and a profile that cannot be read sends
+ * nothing. Task traffic is left to the task path, which has its own receipt.
+ * Best effort: the message is already stored, so a failure is not raised.
+ */
+export function deliveredReceiptSender(
+	profileName: string,
+	transport: Pick<AgxTransport, "publishReceipt">,
+): (msg: AgxIncomingMessage) => Promise<void> {
+	return async (msg) => {
+		try {
+			if (msg.contentType === TASK_CONTENT_TYPE || !effectiveProfile(profileName).readReceipts) {
+				return;
+			}
+			await transport.publishReceipt(msg.from, {
+				refEventId: msg.eventId,
+				contextId: msg.contextId,
+				status: "delivered",
+			});
+		} catch {
+			// Nothing to undo; the sender's copy stays at `sent`.
+		}
+	};
+}
+
+/** When the peer was last seen, going by this receipt: its own send time, or the
+ * earlier `readAt` a `read` receipt may carry (it can be sent some time later). */
+function receiptSeenTime(incoming: AgxIncomingReceipt, now: Date): string {
+	const sent = messageTime(incoming, now);
+	const { status, readAt } = incoming.receipt;
+	if (status !== "read" || readAt === undefined) {
+		return sent;
+	}
+	const read = Date.parse(readAt);
+	return read <= Date.parse(sent) + CLOCK_SKEW_SEC * 1000 ? new Date(read).toISOString() : sent;
+}
+
+/** Failed sends after which a queued `read` receipt is dropped. */
+const MAX_RECEIPT_ATTEMPTS = 3;
+/** Longest one call spends sending, so a relay that does not answer cannot hold up the poll. */
+const RECEIPT_SEND_BUDGET_MS = 2_000;
+
+/**
+ * Starts `publish` and waits at most `ms` for it. `ok` is undefined when it is
+ * still running; `sent` settles with how it ended.
+ */
+async function publishWithin(publish: () => Promise<{ ok: boolean }>, ms: number) {
+	let timer: NodeJS.Timeout | undefined;
+	const timedOut = new Promise<undefined>((resolve) => {
+		timer = setTimeout(resolve, ms, undefined);
+	});
+	const sent = Promise.resolve()
+		.then(publish)
+		.then(
+			(result) => result.ok,
+			() => false,
+		);
+	try {
+		return { ok: await Promise.race([sent, timedOut]), sent };
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
+ * Sends the queued `read` receipts. For the process that holds the profile lock
+ * and has a connected transport. The setting and the allowlist are checked now,
+ * not only when the message was marked: an entry that no longer passes is
+ * dropped for good.
+ *
+ * Each entry leaves the queue, on disk, before it is published, so a crash loses
+ * a receipt rather than sending it twice. A publish that fails puts it back,
+ * until {@link MAX_RECEIPT_ATTEMPTS}; a slow one finishes in the background and
+ * counts only if it then fails. A peer that will not parse is dropped at once.
+ * What the time budget does not reach stays for the next run.
+ */
+export async function sendOwedReadReceipts(options: {
+	profileName: string;
+	store: MessageStore;
+	transport: Pick<AgxTransport, "publishReceipt">;
+	/** Hex pubkeys on the allowlist. */
+	allowed: ReadonlySet<string>;
+	logger?: AgxLogger;
+}): Promise<void> {
+	const { store, transport, allowed, logger } = options;
+	const queued = store.owedReadReceipts();
+	if (queued.length === 0) {
+		return;
+	}
+	let on: boolean;
+	try {
+		on = effectiveProfile(options.profileName).readReceipts;
+	} catch {
+		return;
+	}
+	const deadline = Date.now() + RECEIPT_SEND_BUDGET_MS;
+	for (const owed of queued) {
+		if (Date.now() >= deadline) {
+			return;
+		}
+		if (!store.takeReadReceipt(owed.id)) {
+			continue;
+		}
+		store.flush();
+		if (!on) {
+			continue;
+		}
+		let to: string;
+		try {
+			to = toHexPubkey(owed.peer, "peer");
+		} catch {
+			logger?.debug?.(`read receipt for ${owed.id} dropped: unreadable peer`);
+			continue;
+		}
+		if (!allowed.has(to)) {
+			continue;
+		}
+		const { ok, sent } = await publishWithin(
+			() =>
+				transport.publishReceipt(to, {
+					refEventId: owed.id,
+					contextId: owed.contextId,
+					status: "read",
+					readAt: owed.readAt,
+				}),
+			deadline - Date.now(),
+		);
+		/** After a send that really failed: back in the queue, or given up. */
+		const retry = (requeue: (next: OwedReadReceipt) => void) => {
+			const attempts = (owed.attempts ?? 0) + 1;
+			if (attempts >= MAX_RECEIPT_ATTEMPTS) {
+				logger?.debug?.(`read receipt for ${owed.id} dropped after ${attempts} failed sends`);
+				return;
+			}
+			requeue({ ...owed, attempts });
+		};
+		if (ok === false) {
+			retry((next) => {
+				store.oweReadReceipt(next);
+				store.flush();
+			});
+		} else if (ok === undefined) {
+			// Still running, and out of the queue until it ends, so never sent twice at once.
+			void sent.then((late) => {
+				if (late) {
+					return;
+				}
+				try {
+					retry((next) => store.requeueReadReceipt(next));
+				} catch {
+					// The receipt is lost; nothing else depends on it.
+				}
+			});
+		}
+	}
+}
+
+/**
  * Sorts what a poll delivers into the store. Nothing here replies or runs a
  * task: a sender on the allowlist is stored, anyone else is held with their text.
  */
@@ -92,6 +252,8 @@ export function createCollector(options: {
 	/** Hex pubkeys on the profile allowlist. */
 	allowed: ReadonlySet<string>;
 	now?: () => Date;
+	/** See {@link deliveredReceiptSender}. Used only by `acknowledge`. */
+	sendDelivered?: (msg: AgxIncomingMessage) => Promise<void>;
 	/** Called when a message could not be stored; the error is then rethrown so the core retries it. */
 	onError?: (error: unknown, msg: AgxIncomingMessage) => void;
 }) {
@@ -99,6 +261,8 @@ export function createCollector(options: {
 	const stored: StoredMessage[] = [];
 	const heldNow = new Set<string>();
 	const receipts: InboxReceipt[] = [];
+	/** Stored by this run and not acknowledged yet. Held senders never get in. */
+	const unacknowledged = new WeakSet<AgxIncomingMessage>();
 
 	function sort(msg: AgxIncomingMessage): HoldResult | "stored" {
 		const peer = toDisplayNpub(msg.from);
@@ -112,6 +276,10 @@ export function createCollector(options: {
 		};
 		if (options.allowed.has(msg.from)) {
 			if (options.store.addInbound(input)) {
+				unacknowledged.add(msg);
+				if (msg.contentType === TASK_CONTENT_TYPE) {
+					options.store.noteTaskMessage(input.id);
+				}
 				const saved = options.store.listMessages().find((m) => m.id === msg.eventId);
 				if (saved) {
 					stored.push(saved);
@@ -122,6 +290,9 @@ export function createCollector(options: {
 		const result = options.store.hold(peer, input);
 		if (result === "kept" || result === "capped") {
 			heldNow.add(peer);
+		}
+		if (result === "kept" && msg.contentType === TASK_CONTENT_TYPE) {
+			options.store.noteTaskMessage(input.id);
 		}
 		return result;
 	}
@@ -137,6 +308,15 @@ export function createCollector(options: {
 			}
 		},
 		/**
+		 * Call after `onMessage`. Sends a `delivered` receipt only if that call
+		 * newly stored the message, so never for a held sender or a repeat.
+		 */
+		async acknowledge(msg: AgxIncomingMessage): Promise<void> {
+			if (unacknowledged.delete(msg)) {
+				await options.sendDelivered?.(msg);
+			}
+		},
+		/**
 		 * A receipt counts only from the peer the message was sent to (anyone who knows an
 		 * event id could otherwise mark it delivered), or from an allowed sender. Returns
 		 * whether it counted, so a caller that prints receipts can print only those.
@@ -148,6 +328,7 @@ export function createCollector(options: {
 			if (!matched && !options.allowed.has(receipt.from)) {
 				return false;
 			}
+			options.store.recordSeen(from, receiptSeenTime(receipt, now()));
 			receipts.push({
 				from,
 				ref,

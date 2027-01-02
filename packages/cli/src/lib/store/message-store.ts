@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { parseTaskEnvelope } from "@nostr-agx/core";
 import { z } from "zod";
 import { isSafeId, neutralizeBodyControls, neutralizeControls } from "../inbound-lines.js";
 import { ensureDir, writePrivateText } from "../paths.js";
@@ -60,6 +61,31 @@ const heldSchema = z.looseObject({
 
 export const MESSAGES_FILE = "messages.jsonl";
 export const HELD_FILE = "held.jsonl";
+/** Per contact (npub), the time of the newest receipt from them. Kept beside the
+ * history so the message and held files keep their format. */
+export const LAST_SEEN_FILE = "last-seen.json";
+/** `read` receipts owed to senders and not sent yet. Its own file, so the history
+ * keeps its format. */
+export const OWED_RECEIPTS_FILE = "owed-receipts.json";
+
+/** Ids of task-labelled messages, stored or held. They never get a `read` receipt. */
+export const TASK_MESSAGES_FILE = "task-messages.json";
+
+/** Most `read` receipts kept queued; the oldest is dropped first. */
+const MAX_OWED_RECEIPTS = 500;
+
+const owedSchema = z.object({
+	/** The message that was read. */
+	id: z.string(),
+	peer: z.string(),
+	contextId: z.string(),
+	readAt: z.iso.datetime(),
+	/** Sends that have failed so far. */
+	attempts: z.number().int().optional(),
+});
+
+export type OwedReadReceipt = z.infer<typeof owedSchema>;
+
 /**
  * Changes made by commands that cannot take the profile lock because `serve` holds it
  * for hours: `send`, `held allow|ignore|block`, `thread --mark-read`. One small file
@@ -81,7 +107,8 @@ const outboundSchema = z.object({
 const spoolOpSchema = z.discriminatedUnion("kind", [
 	z.object({ kind: z.literal("outbound"), message: outboundSchema }),
 	z.object({ kind: z.literal("decision"), action: z.enum(["allow", "ignore", "block"]), npub: z.string() }),
-	z.object({ kind: z.literal("read"), contextId: z.string() }),
+	z.object({ kind: z.literal("read"), contextId: z.string(), receipt: z.boolean().optional() }),
+	z.object({ kind: z.literal("owe"), owed: owedSchema }),
 ]);
 
 export type SpoolOp = z.infer<typeof spoolOpSchema>;
@@ -121,6 +148,32 @@ function readLines<T>(path: string, schema: z.ZodType<T>): ParsedLines<T> {
 
 function writeLines(path: string, records: unknown[], unknown: string[]): void {
 	writePrivateText(path, [...records.map((record) => JSON.stringify(record)), ...unknown].map((line) => `${line}\n`).join(""));
+}
+
+/** A missing or unreadable file means nothing is known; the next receipt rewrites it. */
+function readLastSeen(path: string): Map<string, string> {
+	try {
+		return new Map(Object.entries(z.record(z.string(), z.iso.datetime()).parse(JSON.parse(readFileSync(path, "utf8")))));
+	} catch {
+		return new Map();
+	}
+}
+
+/** A missing or unreadable file means nothing is owed: better to send no receipt than a wrong one. */
+function readOwed(path: string): Map<string, OwedReadReceipt> {
+	try {
+		return new Map(z.array(owedSchema).parse(JSON.parse(readFileSync(path, "utf8"))).map((owed) => [owed.id, owed]));
+	} catch {
+		return new Map();
+	}
+}
+
+function readIds(path: string): Set<string> {
+	try {
+		return new Set(z.array(z.string()).parse(JSON.parse(readFileSync(path, "utf8"))));
+	} catch {
+		return new Set();
+	}
 }
 
 function heldText(text: string): string {
@@ -170,6 +223,15 @@ export class MessageStore {
 	private held: HeldSender[];
 	private messagesDirty = false;
 	private heldDirty = false;
+	private readonly lastSeenPath: string;
+	private readonly lastSeen: Map<string, string>;
+	private lastSeenDirty = false;
+	private readonly owedPath: string;
+	private readonly owed: Map<string, OwedReadReceipt>;
+	private owedDirty = false;
+	private readonly taskPath: string;
+	private readonly taskIds: Set<string>;
+	private taskIdsDirty = false;
 	/** Lines a newer version wrote that this one keeps but does not read. */
 	private messagesUnknown: string[];
 	private heldUnknown: string[];
@@ -197,6 +259,12 @@ export class MessageStore {
 	) {
 		this.messagesPath = join(dir, MESSAGES_FILE);
 		this.heldPath = join(dir, HELD_FILE);
+		this.lastSeenPath = join(dir, LAST_SEEN_FILE);
+		this.lastSeen = readLastSeen(this.lastSeenPath);
+		this.owedPath = join(dir, OWED_RECEIPTS_FILE);
+		this.owed = readOwed(this.owedPath);
+		this.taskPath = join(dir, TASK_MESSAGES_FILE);
+		this.taskIds = readIds(this.taskPath);
 		this.maxMessages = options.maxMessages ?? Number.POSITIVE_INFINITY;
 		// Read in the opposite order to `flush()`, which writes the history, then the held list,
 		// then deletes the queued files. A reader that read the history first and the queue last
@@ -221,11 +289,12 @@ export class MessageStore {
 			this.applySpool(queued);
 		} else {
 			// A reader sees pending changes but writes nothing.
-			const { messagesDirty, heldDirty } = this;
+			const { messagesDirty, heldDirty, owedDirty } = this;
 			this.applySpool(queued);
 			this.claimed = [];
 			this.messagesDirty = messagesDirty;
 			this.heldDirty = heldDirty;
+			this.owedDirty = owedDirty;
 		}
 	}
 
@@ -259,7 +328,9 @@ export class MessageStore {
 		if (op.kind === "outbound") {
 			this.addOutbound(op.message);
 		} else if (op.kind === "read") {
-			this.markRead({ contextId: op.contextId });
+			this.markRead({ contextId: op.contextId }, { oweReceipt: op.receipt === true });
+		} else if (op.kind === "owe") {
+			this.oweReadReceipt(op.owed);
 		} else if (op.action === "allow") {
 			this.releaseHeld(op.npub);
 		} else {
@@ -481,8 +552,12 @@ export class MessageStore {
 		return this.listMessages({ contextId });
 	}
 
-	/** Mark messages read, by id or by thread. Returns how many changed. */
-	markRead(target: { ids: string[] } | { contextId: string }): number {
+	/**
+	 * Mark messages read, by id or by thread. Returns how many changed. With
+	 * `oweReceipt`, each received message that this call marks is queued for a
+	 * `read` receipt; one already read is never queued again.
+	 */
+	markRead(target: { ids: string[] } | { contextId: string }, options: { oweReceipt?: boolean } = {}): number {
 		const stamp = this.now().toISOString();
 		let changed = 0;
 		for (const m of this.messages) {
@@ -490,12 +565,50 @@ export class MessageStore {
 			if (hit && m.readAt === null) {
 				m.readAt = stamp;
 				changed += 1;
+				// The text check covers task messages stored before they were labelled.
+				const isTask = this.taskIds.has(m.id) || parseTaskEnvelope(m.text) !== null;
+				if (options.oweReceipt === true && m.direction === "in" && m.contextId !== null && !isTask) {
+					this.oweReadReceipt({ id: m.id, peer: m.peer, contextId: m.contextId, readAt: stamp });
+				}
 			}
 		}
 		if (changed > 0) {
 			this.messagesDirty = true;
 		}
 		return changed;
+	}
+
+	noteTaskMessage(id: string): void {
+		this.taskIds.add(id);
+		this.taskIdsDirty = true;
+	}
+
+	oweReadReceipt(owed: OwedReadReceipt): void {
+		this.owed.set(owed.id, owed);
+		for (const id of this.owed.keys()) {
+			if (this.owed.size <= MAX_OWED_RECEIPTS) {
+				break;
+			}
+			this.owed.delete(id);
+		}
+		this.owedDirty = true;
+	}
+
+	/** Put one back from a send that failed late, when this store may no longer
+	 * hold the lock: queued like any other command's change. */
+	requeueReadReceipt(owed: OwedReadReceipt): void {
+		MessageStore.spool(this.dir, { kind: "owe", owed });
+	}
+
+	owedReadReceipts(): OwedReadReceipt[] {
+		return [...this.owed.values()];
+	}
+
+	/** Remove one from the queue. False when it is no longer there. */
+	takeReadReceipt(id: string): boolean {
+		const taken = this.owed.delete(id);
+		this.owedDirty ||= taken;
+		return taken;
 	}
 
 	/**
@@ -517,6 +630,18 @@ export class MessageStore {
 			this.messagesDirty = true;
 		}
 		return true;
+	}
+
+	/** `at` (ISO 8601, UTC) is when a receipt from `peer` was sent; only a newer time counts. */
+	recordSeen(peer: string, at: string): void {
+		if (at > (this.lastSeen.get(peer) ?? "")) {
+			this.lastSeen.set(peer, at);
+			this.lastSeenDirty = true;
+		}
+	}
+
+	lastSeenAt(peer: string): string | null {
+		return this.lastSeen.get(peer) ?? null;
 	}
 
 	/** Senders waiting for a decision. */
@@ -597,6 +722,14 @@ export class MessageStore {
 
 	/** Write what changed. A quiet run writes nothing. */
 	flush(): void {
+		// Before the history, so a crash cannot leave a task message without its label.
+		if (this.taskIdsDirty) {
+			// Only ids still in the history or held, so the file grows no faster than they do.
+			const held = new Set(this.held.flatMap((sender) => sender.messages.map((m) => m.id)));
+			const kept = [...this.taskIds].filter((id) => this.ids.has(id) || held.has(id));
+			writePrivateText(this.taskPath, `${JSON.stringify(kept)}\n`);
+			this.taskIdsDirty = false;
+		}
 		if (this.messagesDirty) {
 			writeLines(this.messagesPath, this.messages, this.messagesUnknown);
 			this.messagesDirty = false;
@@ -604,6 +737,14 @@ export class MessageStore {
 		if (this.heldDirty) {
 			writeLines(this.heldPath, this.held, this.heldUnknown);
 			this.heldDirty = false;
+		}
+		if (this.lastSeenDirty) {
+			writePrivateText(this.lastSeenPath, `${JSON.stringify(Object.fromEntries(this.lastSeen))}\n`);
+			this.lastSeenDirty = false;
+		}
+		if (this.owedDirty) {
+			writePrivateText(this.owedPath, `${JSON.stringify([...this.owed.values()])}\n`);
+			this.owedDirty = false;
 		}
 		// Only after the history is on disk, so a crash re-reads the spool.
 		for (const file of this.claimed) {

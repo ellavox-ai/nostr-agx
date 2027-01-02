@@ -4,10 +4,12 @@ import { AgxCliError, EXIT } from "../lib/errors.js";
 import { loadIdentity } from "../lib/identity.js";
 import {
 	createCollector,
+	deliveredReceiptSender,
 	heldList,
 	INBOX_SCHEMA,
 	type InboxReport,
 	renderInboxLines,
+	sendOwedReadReceipts,
 	storeSummary,
 	summarize,
 	summaryLine,
@@ -125,13 +127,13 @@ export async function runInboxCommand(options: InboxOptions, control: InboxRunCo
 		const state = loadState(profileName);
 		const store = new MessageStore(profileDir(profileName), undefined, { claimSpool: true });
 		const seen = new FileSeenStore(profileName);
+		const transport = await createTransport(profile, identity, logger, { profileName });
 		const collector = createCollector({
 			store,
 			allowed,
+			sendDelivered: deliveredReceiptSender(profileName, transport),
 			onError: (error) => warn(`A message could not be stored and will be retried: ${error instanceof Error ? error.message : String(error)}`),
 		});
-
-		const transport = await createTransport(profile, identity, logger, { profileName });
 		const client = new AgxClient({
 			transport,
 			seen,
@@ -141,6 +143,7 @@ export async function runInboxCommand(options: InboxOptions, control: InboxRunCo
 			authorize: () => false,
 			onMessage: (msg) => {
 				collector.onMessage(msg);
+				return collector.acknowledge(msg);
 			},
 			onReceipt: (receipt) => {
 				collector.onReceipt(receipt);
@@ -177,6 +180,7 @@ export async function runInboxCommand(options: InboxOptions, control: InboxRunCo
 					store.absorbSpool();
 					refreshAllowed();
 					try {
+						await sendOwedReadReceipts({ profileName, store, transport, allowed, logger });
 						const outcome = await pumpWithin(client, remaining, control.signal);
 						if (outcome.interrupted) {
 							interrupted = true;
@@ -235,6 +239,7 @@ export async function runInboxCommand(options: InboxOptions, control: InboxRunCo
 					}
 				}
 			} else {
+				await sendOwedReadReceipts({ profileName, store, transport, allowed, logger });
 				const outcome = await pumpWithin(client, waitSec * 1000);
 				if (outcome.result?.complete) {
 					cursor = outcome.result.cursor;
